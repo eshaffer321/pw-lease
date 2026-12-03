@@ -403,7 +403,16 @@ func resolveTracePath(tracePath, reportDir, traceBaseDir string) string {
 	if strings.TrimSpace(tracePath) == "" {
 		return ""
 	}
-	candidates := []string{tracePath}
+	norm := strings.ReplaceAll(tracePath, "\\", "/")
+	base := filepath.Base(norm)
+	parent := filepath.Base(filepath.Dir(norm))
+	parentAndBase := ""
+	if parent != "" && parent != "." && parent != "/" {
+		parentAndBase = filepath.Join(parent, base)
+	}
+
+	var candidates []string
+	candidates = append(candidates, tracePath)
 	if !filepath.IsAbs(tracePath) {
 		if traceBaseDir != "" {
 			candidates = append(candidates, filepath.Join(traceBaseDir, tracePath))
@@ -411,13 +420,92 @@ func resolveTracePath(tracePath, reportDir, traceBaseDir string) string {
 		if reportDir != "" {
 			candidates = append(candidates, filepath.Join(reportDir, tracePath))
 		}
-	} else if traceBaseDir != "" {
-		candidates = append(candidates, filepath.Join(traceBaseDir, filepath.Base(tracePath)))
+	} else {
+		// Playwright reports store absolute runner paths (e.g. /home/runner/work/.../test-results/<test-slug>-retry1/trace.zip).
+		// When a separate CI report job downloads artifacts into traceBaseDir, match by `<parent>/<base>` and `test-results/...`.
+		if idx := strings.LastIndex(norm, "/test-results/"); idx >= 0 {
+			relFromTestResults := norm[idx+1:] // "test-results/<slug>/trace.zip"
+			relInsideTestResults := strings.TrimPrefix(relFromTestResults, "test-results/")
+			for _, root := range []string{traceBaseDir, reportDir} {
+				if root != "" {
+					candidates = append(candidates,
+						filepath.Join(root, filepath.FromSlash(relFromTestResults)),
+						filepath.Join(root, filepath.FromSlash(relInsideTestResults)),
+					)
+				}
+			}
+		}
+		for _, root := range []string{traceBaseDir, reportDir} {
+			if root != "" {
+				if parentAndBase != "" {
+					candidates = append(candidates, filepath.Join(root, parentAndBase))
+				}
+				candidates = append(candidates, filepath.Join(root, base))
+			}
+		}
 	}
 	for _, c := range candidates {
 		if info, err := os.Stat(c); err == nil && !info.IsDir() {
 			return c
 		}
+	}
+
+	// Fallback: walk nested artifact layouts (e.g. actions/download-artifact creating
+	// `<traceBaseDir>/<artifact-name>/test-results/<test-slug>-retry1/trace.zip`).
+	// Prefer the report's own artifact root first, and reject ambiguous multi-matches.
+	if parentAndBase != "" {
+		wantSuffix := "/" + strings.ToLower(filepath.ToSlash(parentAndBase))
+		if reportDir != "" && traceBaseDir != "" {
+			if artifactRoot := findContainingArtifactRoot(reportDir, traceBaseDir); artifactRoot != "" {
+				if match := findUniqueSuffixMatch(artifactRoot, wantSuffix); match != "" {
+					return match
+				}
+			}
+		}
+		if traceBaseDir != "" {
+			if match := findUniqueSuffixMatch(traceBaseDir, wantSuffix); match != "" {
+				return match
+			}
+		}
+	}
+	return ""
+}
+
+// findContainingArtifactRoot returns the top-level subdirectory of baseDir containing reportDir
+// (e.g. `artifacts/pw-lease-shard-1` for reportDir `artifacts/pw-lease-shard-1/pw-lease-reports`).
+func findContainingArtifactRoot(reportDir, baseDir string) string {
+	absReport, err1 := filepath.Abs(reportDir)
+	absBase, err2 := filepath.Abs(baseDir)
+	if err1 != nil || err2 != nil {
+		return ""
+	}
+	rel, err := filepath.Rel(absBase, absReport)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return ""
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		return ""
+	}
+	return filepath.Join(absBase, parts[0])
+}
+
+func findUniqueSuffixMatch(root, wantSuffix string) string {
+	var matches []string
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix("/"+strings.ToLower(filepath.ToSlash(p)), wantSuffix) {
+			matches = append(matches, p)
+			if len(matches) > 1 {
+				return filepath.SkipAll
+			}
+		}
+		return nil
+	})
+	if len(matches) == 1 {
+		return matches[0]
 	}
 	return ""
 }

@@ -176,3 +176,37 @@ func TestUpsertPRCommentCreateAndUpdate(t *testing.T) {
 		t.Fatalf("second upsert failed: res=%+v err=%v patchCount=%d", r2, err, patchCount)
 	}
 }
+
+func TestResolveTracePathCrossRunnerArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	shard1Trace := filepath.Join(dir, "artifacts", "shard-1", "test-results", "workspaces-onboarding-retry1", "trace.zip")
+	if err := os.MkdirAll(filepath.Dir(shard1Trace), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeMiniTraceZip(t, shard1Trace)
+
+	// Unique match across artifacts resolves cleanly.
+	runnerTracePath := "/home/runner/work/dub/dub/apps/web/test-results/workspaces-onboarding-retry1/trace.zip"
+	got := resolveTracePath(runnerTracePath, filepath.Join(dir, "reports"), filepath.Join(dir, "artifacts"))
+	if got != shard1Trace {
+		t.Fatalf("expected resolved trace %q, got %q", shard1Trace, got)
+	}
+
+	// Add a second shard with the same trace slug: report inside shard-2 must resolve shard-2's trace,
+	// while an unrelated report directory must reject the ambiguous match.
+	shard2Trace := filepath.Join(dir, "artifacts", "shard-2", "test-results", "workspaces-onboarding-retry1", "trace.zip")
+	if err := os.MkdirAll(filepath.Dir(shard2Trace), 0o755); err != nil {
+		t.Fatalf("mkdir shard2: %v", err)
+	}
+	writeMiniTraceZip(t, shard2Trace)
+
+	gotScoped := resolveTracePath(runnerTracePath, filepath.Join(dir, "artifacts", "shard-2", "pw-lease-reports"), filepath.Join(dir, "artifacts"))
+	if gotScoped != shard2Trace {
+		t.Fatalf("expected artifact-scoped match %q, got %q", shard2Trace, gotScoped)
+	}
+
+	gotAmbiguous := resolveTracePath(runnerTracePath, filepath.Join(dir, "unrelated-reports"), filepath.Join(dir, "artifacts"))
+	if gotAmbiguous != "" {
+		t.Fatalf("expected empty result for ambiguous trace match, got %q", gotAmbiguous)
+	}
+}

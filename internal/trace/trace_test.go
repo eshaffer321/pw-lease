@@ -204,3 +204,95 @@ func TestStreamingLargeOver10MBTraceNeverCrashesAndStaysUnder2KB(t *testing.T) {
 		t.Fatalf("trimmed JSON invalid: %v", err)
 	}
 }
+
+func TestRealPlaywright152TraceZipFormat(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "pw152-trace.zip")
+
+	// Real Playwright v1.52 trace.zip has separate test.trace and 0-trace.trace files
+	// with overlapping call@1/call@2 IDs, integer stack IDs in 0-trace.stacks,
+	// selectors containing the word "input", and post-failure screenshot/close teardown calls.
+	testTrace := strings.Join([]string{
+		`{"version":7,"type":"context-options","origin":"testRunner","browserName":"","wallTime":1700000000000,"monotonicTime":1}`,
+		`{"type":"before","callId":"call@1","startTime":10,"class":"Test","method":"step","apiName":"Before Hooks"}`,
+		`{"type":"after","callId":"call@1","endTime":20}`,
+		`{"type":"before","callId":"call@2","startTime":500,"class":"Test","method":"step","apiName":"expect.toBeVisible"}`,
+		`{"type":"after","callId":"call@2","endTime":5500,"error":{"name":"Error","message":"expect(locator).toBeVisible() failed"}}`,
+		`{"type":"before","callId":"call@3","startTime":5510,"class":"Test","method":"step","apiName":"After Hooks"}`,
+		`{"type":"before","callId":"call@4","startTime":5520,"class":"Test","method":"step","apiName":"page.screenshot"}`,
+		`{"type":"after","callId":"call@4","endTime":5600}`,
+		`{"type":"after","callId":"call@3","endTime":5620}`,
+	}, "\n") + "\n"
+
+	browserTrace := strings.Join([]string{
+		`{"version":7,"type":"context-options","origin":"library","browserName":"chromium","title":"sign up new user"}`,
+		`{"type":"before","callId":"call@1","startTime":100,"apiName":"page.goto","params":{"url":"http://localhost:8888/register"}}`,
+		`{"type":"after","callId":"call@1","endTime":200}`,
+		`{"type":"before","callId":"call@2","startTime":250,"apiName":"locator.fill","params":{"selector":"input[name=\"email\"]"}}`,
+		`{"type":"input","callId":"call@2","point":{"x":10,"y":20}}`,
+		`{"type":"after","callId":"call@2","endTime":300}`,
+		`{"type":"before","callId":"call@3","startTime":5525,"apiName":"browserContext.close"}`,
+		`{"type":"after","callId":"call@3","endTime":5610}`,
+	}, "\n") + "\n"
+
+	// Real Playwright 0-trace.stacks uses numeric IDs (1 -> call@1, 2 -> call@2).
+	stacksJSON := `{"files":["/repo/apps/web/playwright/workspaces/auth.setup.ts"],"stacks":[[1,[[0,15,3,""]]],[2,[[0,18,3,""]]]]}`
+
+	buildSyntheticTraceZip(t, zipPath, map[string]string{
+		"test.trace":     testTrace,
+		"0-trace.trace":  browserTrace,
+		"0-trace.stacks": stacksJSON,
+	})
+
+	pt, err := ParseZipFile(zipPath)
+	if err != nil {
+		t.Fatalf("ParseZipFile: %v", err)
+	}
+	if pt.BrowserName != "chromium" {
+		t.Fatalf("expected browserName chromium, got %q", pt.BrowserName)
+	}
+	// Verify numeric stack ID mapped to 0-trace.trace call@2 (input[name="email"]) without leaking into test.trace call@2.
+	var sawEmailFill bool
+	for _, a := range pt.Actions {
+		if a.APIName == "locator.fill" && strings.Contains(a.Target, "input[name=") {
+			sawEmailFill = true
+			if a.Line != 18 || !strings.HasSuffix(a.File, "workspaces/auth.setup.ts") {
+				t.Fatalf("expected numeric stack mapping to auth.setup.ts:18, got %s:%d", a.File, a.Line)
+			}
+		}
+		if a.APIName == "expect.toBeVisible" && a.File != "" {
+			t.Fatalf("test.trace action must not inherit 0-trace.stacks location, got %s:%d", a.File, a.Line)
+		}
+	}
+	if !sawEmailFill {
+		t.Fatalf("locator.fill with input selector was dropped or overwritten: %+v", pt.Actions)
+	}
+
+	pkt := BuildPacket(pt, PacketOptions{Retries: 1})
+	if len(pkt.LastActions) == 0 {
+		t.Fatalf("expected non-empty LastActions")
+	}
+	last := pkt.LastActions[len(pkt.LastActions)-1]
+	if !last.Failed || !strings.Contains(last.Label, "expect.toBeVisible") {
+		t.Fatalf("expected failing action last (After Hooks screenshot trimmed), got %+v", pkt.LastActions)
+	}
+
+	// Verify repeated identical clicks in the same stream are kept AND actions after a caught error are preserved.
+	caught := &ParsedTrace{
+		Actions: []ParsedAction{
+			{Ordinal: "0-trace", CallID: "call@1", APIName: "locator.click", Target: "button", StartTime: 100, EndTime: 150},
+			{Ordinal: "0-trace", CallID: "call@2", APIName: "locator.click", Target: "button", StartTime: 200, EndTime: 250},
+			{Ordinal: "0-trace", CallID: "call@3", APIName: "locator.click", Target: "optional-modal", StartTime: 300, EndTime: 500, Error: "TimeoutError: caught"},
+			{Ordinal: "0-trace", CallID: "call@4", APIName: "page.goto", Target: "/next", StartTime: 600, EndTime: 700},
+			{Ordinal: "test", CallID: "call@5", APIName: "After Hooks", StartTime: 800, EndTime: 900, IsHook: true},
+			{Ordinal: "test", CallID: "call@6", APIName: "page.screenshot", StartTime: 810, EndTime: 850},
+		},
+	}
+	caughtPkt := BuildPacket(caught, PacketOptions{})
+	if len(caughtPkt.LastActions) != 4 {
+		t.Fatalf("expected 4 preserved user actions (both clicks + caught error + page.goto, excluding After Hooks screenshot), got %+v", caughtPkt.LastActions)
+	}
+	if !strings.Contains(caughtPkt.LastActions[3].Label, "page.goto") {
+		t.Fatalf("expected post-caught-error page.goto preserved, got %+v", caughtPkt.LastActions)
+	}
+}

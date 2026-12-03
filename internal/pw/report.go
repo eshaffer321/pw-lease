@@ -77,17 +77,18 @@ type Annotation struct {
 
 // JSONTestResult captures one execution attempt of a test.
 type JSONTestResult struct {
-	WorkerIndex   int          `json:"workerIndex"`
-	ParallelIndex int          `json:"parallelIndex"`
-	Status        string       `json:"status"` // passed, failed, timedOut, skipped, interrupted
-	Duration      float64      `json:"duration"`
-	Error         *TestError   `json:"error,omitempty"`
-	Errors        []TestError  `json:"errors,omitempty"`
-	Stdout        []StdIOEntry `json:"stdout,omitempty"`
-	Stderr        []StdIOEntry `json:"stderr,omitempty"`
-	Retry         int          `json:"retry"`
-	StartTime     string       `json:"startTime"`
-	Attachments   []Attachment `json:"attachments,omitempty"`
+	WorkerIndex   int            `json:"workerIndex"`
+	ParallelIndex int            `json:"parallelIndex"`
+	Status        string         `json:"status"` // passed, failed, timedOut, skipped, interrupted
+	Duration      float64        `json:"duration"`
+	Error         *TestError     `json:"error,omitempty"`
+	Errors        []TestError    `json:"errors,omitempty"`
+	ErrorLocation *ErrorLocation `json:"errorLocation,omitempty"`
+	Stdout        []StdIOEntry   `json:"stdout,omitempty"`
+	Stderr        []StdIOEntry   `json:"stderr,omitempty"`
+	Retry         int            `json:"retry"`
+	StartTime     string         `json:"startTime"`
+	Attachments   []Attachment   `json:"attachments,omitempty"`
 }
 
 // StdIOEntry represents captured stdout/stderr chunk in a Playwright report.
@@ -235,16 +236,16 @@ func ParseJSONReportBytes(data []byte) (*JSONReport, error) {
 	return &rep, nil
 }
 
+type specAccum struct {
+	file      string
+	projects  map[string]struct{}
+	testCount int
+}
+
 // ExtractManifest converts a `--list --reporter=json` report into a deduplicated, sorted spec manifest.
 // cwd is used to compute runnable ExecPath values relative to the current working directory.
 func ExtractManifest(rep *JSONReport, cwd string) *Manifest {
-	type accum struct {
-		file      string
-		projects  map[string]struct{}
-		testCount int
-	}
-
-	byFile := make(map[string]*accum)
+	byFile := make(map[string]*specAccum)
 	activeProjects := make(map[string]struct{})
 
 	var walk func(suites []JSONSuite, inheritedFile string)
@@ -265,7 +266,7 @@ func ExtractManifest(rep *JSONReport, cwd string) *Manifest {
 				}
 				a, ok := byFile[normFile]
 				if !ok {
-					a = &accum{
+					a = &specAccum{
 						file:     normFile,
 						projects: make(map[string]struct{}),
 					}
@@ -343,6 +344,45 @@ func ExtractManifest(rep *JSONReport, cwd string) *Manifest {
 	manifest.Specs = specs
 	manifest.TotalSpecs = len(specs)
 	return manifest
+}
+
+// MarkDependencyProjects marks explicitly named projects as auto-dependency projects
+// (useful when Playwright's JSON reporter omits `dependencies` from config.projects).
+func (m *Manifest) MarkDependencyProjects(names []string) {
+	if m == nil || len(names) == 0 {
+		return
+	}
+	depSet := make(map[string]struct{}, len(m.DependencyProjects)+len(names))
+	for _, p := range m.DependencyProjects {
+		depSet[p] = struct{}{}
+	}
+	for _, raw := range names {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				depSet[p] = struct{}{}
+			}
+		}
+	}
+	deps := make([]string, 0, len(depSet))
+	for p := range depSet {
+		deps = append(deps, p)
+	}
+	sort.Strings(deps)
+	m.DependencyProjects = deps
+
+	for i := range m.Specs {
+		if len(m.Specs[i].Projects) == 0 {
+			continue
+		}
+		allDep := true
+		for _, p := range m.Specs[i].Projects {
+			if _, ok := depSet[p]; !ok {
+				allDep = false
+				break
+			}
+		}
+		m.Specs[i].IsDependency = allDep
+	}
 }
 
 // ShardableSpecs returns specs to distribute across shards.
@@ -463,6 +503,7 @@ func ExtractSpecOutcomes(rep *JSONReport) []SpecOutcome {
 					var maxRetry int
 					var tracePaths []string
 					var lastErr *TestError
+					var lastErrLoc *ErrorLocation
 
 					for _, r := range t.Results {
 						testDuration += r.Duration
@@ -471,9 +512,20 @@ func ExtractSpecOutcomes(rep *JSONReport) []SpecOutcome {
 						}
 						if r.Error != nil {
 							lastErr = r.Error
+							lastErrLoc = nil
+							if r.Error.Location != nil && r.Error.Location.Line > 0 {
+								lastErrLoc = r.Error.Location
+							}
 						} else if len(r.Errors) > 0 {
 							errCopy := r.Errors[len(r.Errors)-1]
 							lastErr = &errCopy
+							lastErrLoc = nil
+							if errCopy.Location != nil && errCopy.Location.Line > 0 {
+								lastErrLoc = errCopy.Location
+							}
+						}
+						if r.ErrorLocation != nil && r.ErrorLocation.Line > 0 {
+							lastErrLoc = r.ErrorLocation
 						}
 						for _, att := range r.Attachments {
 							if isTraceAttachment(att) && att.Path != "" {
@@ -501,8 +553,11 @@ func ExtractSpecOutcomes(rep *JSONReport) []SpecOutcome {
 							lastTrace = tracePaths[len(tracePaths)-1]
 						}
 						line := sp.Line
-						if lastErr != nil && lastErr.Location != nil && lastErr.Location.Line > 0 {
-							line = lastErr.Location.Line
+						if lastErrLoc != nil && lastErrLoc.Line > 0 {
+							locFile := NormalizeSpecFile(lastErrLoc.File)
+							if locFile == "" || strings.HasSuffix(locFile, normFile) {
+								line = lastErrLoc.Line
+							}
 						}
 						out.Failures = append(out.Failures, TestFailure{
 							Title:          fullTitle,

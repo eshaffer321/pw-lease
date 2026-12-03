@@ -254,3 +254,125 @@ exit 0
 		t.Fatalf("expected reporter and project flags in command output, got %q", outBuf.String())
 	}
 }
+
+func TestPlaywright152Compatibility(t *testing.T) {
+	// Real Playwright v1.52 JSONReporter omits `dependencies` from config.projects
+	// and places failing line info in result.errorLocation.
+	raw := `{
+		"config": {
+			"rootDir": "/repo/apps/web/playwright",
+			"projects": [
+				{"id": "workspace-setup", "name": "workspace-setup", "testDir": "/repo/apps/web/playwright"},
+				{"id": "workspaces", "name": "workspaces", "testDir": "/repo/apps/web/playwright/workspaces"},
+				{"id": "chromium-workspace", "name": "chromium-workspace", "testDir": "/repo/apps/web/playwright"}
+			]
+		},
+		"stats": {"duration": 15000, "expected": 2, "unexpected": 1, "flaky": 0, "skipped": 0},
+		"suites": [
+			{
+				"title": "workspaces/auth.setup.ts",
+				"file": "workspaces/auth.setup.ts",
+				"specs": [
+					{"title": "sign up new user", "file": "workspaces/auth.setup.ts", "line": 11, "tests": [{"projectName": "workspace-setup", "status": "expected", "results": [{"status": "passed", "duration": 3000}]}]}
+				]
+			},
+			{
+				"title": "workspaces/onboarding-dub-links.spec.ts",
+				"file": "workspaces/onboarding-dub-links.spec.ts",
+				"specs": [
+					{"title": "complete workspace onboarding", "file": "workspaces/onboarding-dub-links.spec.ts", "line": 8, "tests": [{"projectName": "workspaces", "status": "unexpected", "results": [{"status": "failed", "duration": 9000, "retry": 1, "error": {"message": "expect(locator).toBeVisible() failed"}, "errorLocation": {"file": "/repo/apps/web/playwright/workspaces/onboarding-dub-links.spec.ts", "line": 44, "column": 5}}]}]}
+				]
+			}
+		]
+	}`
+
+	rep, err := ParseJSONReportBytes([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseJSONReportBytes: %v", err)
+	}
+
+	m := ExtractManifest(rep, "/repo/apps/web")
+	// Without explicit dependencies in config.projects, filename conventions alone must NOT drop projects.
+	if len(m.DependencyProjects) != 0 || len(m.ShardableSpecs(true)) != 2 {
+		t.Fatalf("expected no guessed dependency projects by default, got deps=%v shardable=%+v", m.DependencyProjects, m.ShardableSpecs(true))
+	}
+	// Opt-in MarkDependencyProjects marks workspace-setup cleanly.
+	m.MarkDependencyProjects([]string{"workspace-setup"})
+	if len(m.DependencyProjects) != 1 || m.DependencyProjects[0] != "workspace-setup" {
+		t.Fatalf("expected explicit workspace-setup dependency project, got %v", m.DependencyProjects)
+	}
+	shardable := m.ShardableSpecs(true)
+	if len(shardable) != 1 || shardable[0].ExecPath != "playwright/workspaces/onboarding-dub-links.spec.ts" {
+		t.Fatalf("unexpected shardable specs: %+v", shardable)
+	}
+
+	outcomes := ExtractSpecOutcomes(rep)
+	var foundFail bool
+	for _, o := range outcomes {
+		if o.File == "workspaces/onboarding-dub-links.spec.ts" {
+			foundFail = true
+			if len(o.Failures) != 1 || o.Failures[0].Line != 44 {
+				t.Fatalf("expected failure line 44 from result.errorLocation, got %+v", o.Failures)
+			}
+		}
+	}
+	if !foundFail {
+		t.Fatalf("expected onboarding failure outcome")
+	}
+
+	// Verify a newer retry error without location clears an earlier retry's location (falls back to spec line).
+	retryRaw := `{
+		"config": {"rootDir": "/repo/apps/web/playwright"},
+		"suites": [{
+			"title": "a.spec.ts", "file": "a.spec.ts",
+			"specs": [{
+				"title": "flaky fail", "file": "a.spec.ts", "line": 10,
+				"tests": [{
+					"projectName": "api", "status": "unexpected",
+					"results": [
+						{"status": "failed", "duration": 100, "retry": 0, "error": {"message": "first", "location": {"file": "a.spec.ts", "line": 44}}},
+						{"status": "failed", "duration": 100, "retry": 1, "error": {"message": "second without location"}}
+					]
+				}]
+			}]
+		}]
+	}`
+	retryRep, err := ParseJSONReportBytes([]byte(retryRaw))
+	if err != nil {
+		t.Fatalf("ParseJSONReportBytes retry: %v", err)
+	}
+	retryOut := ExtractSpecOutcomes(retryRep)
+	if len(retryOut) != 1 || len(retryOut[0].Failures) != 1 || retryOut[0].Failures[0].Line != 10 {
+		t.Fatalf("expected fallback to spec line 10 when retry 1 error has no location, got %+v", retryOut)
+	}
+
+	// Verify RunnerConfig.Projects passes repeated --project flags and sets PLAYWRIGHT_JSON_OUTPUT_FILE.
+	dir := t.TempDir()
+	fakePW := filepath.Join(dir, "fake-pw-multi.sh")
+	script := `#!/bin/sh
+if [ -z "$PLAYWRIGHT_JSON_OUTPUT_FILE" ] || [ "$PLAYWRIGHT_JSON_OUTPUT_FILE" != "$PLAYWRIGHT_JSON_OUTPUT_NAME" ]; then
+  echo "missing or mismatched PLAYWRIGHT_JSON_OUTPUT_FILE" >&2
+  exit 2
+fi
+cat > "$PLAYWRIGHT_JSON_OUTPUT_FILE" <<'EOF'
+{"config":{"rootDir":"` + dir + `/playwright"},"stats":{"duration":50},"suites":[]}
+EOF
+echo "args: $*"
+`
+	if err := os.WriteFile(fakePW, []byte(script), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	var out strings.Builder
+	res, err := RunSpecs(context.Background(), RunnerConfig{
+		CommandPrefix: []string{fakePW},
+		WorkDir:       dir,
+		Projects:      []string{"workspaces", "chromium-workspace"},
+		Stdout:        &out,
+	}, []string{"playwright/workspaces/billing-trial.spec.ts"}, filepath.Join(dir, "rep.json"))
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("RunSpecs failed: err=%v res=%+v", err, res)
+	}
+	if !strings.Contains(out.String(), "--project=workspaces") || !strings.Contains(out.String(), "--project=chromium-workspace") {
+		t.Fatalf("expected repeated --project flags, got %q", out.String())
+	}
+}

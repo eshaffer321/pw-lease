@@ -27,6 +27,7 @@ const (
 
 // ParsedAction is one Playwright call reconstructed from trace JSONL events.
 type ParsedAction struct {
+	Ordinal    string
 	CallID     string
 	APIName    string
 	Title      string
@@ -119,9 +120,11 @@ func ParseZipReader(zr *zip.Reader) (*ParsedTrace, error) {
 	sort.Slice(stackFiles, func(i, j int) bool { return stackFiles[i].Name < stackFiles[j].Name })
 
 	// 1. Optional *.stacks lookup (Playwright v7+ compressed call stacks).
+	// Keyed by "<ordinal>:<callId>" so test.trace and 0-trace.trace call@N IDs never collide.
 	callStacks := make(map[string]stackLoc)
 	for _, sf := range stackFiles {
-		_ = parseStacksFile(sf, callStacks)
+		ord := traceOrdinal(sf.Name)
+		_ = parseStacksFile(sf, ord, callStacks)
 	}
 
 	// 2. Stream *.trace JSONL files.
@@ -130,12 +133,13 @@ func ParseZipReader(zr *zip.Reader) (*ParsedTrace, error) {
 	seenConsole := make(map[string]bool)
 
 	for _, tf := range traceFiles {
+		ord := traceOrdinal(tf.Name)
 		rc, err := tf.Open()
 		if err != nil {
 			return nil, fmt.Errorf("open %s: %w", tf.Name, err)
 		}
 		err = streamJSONLines(rc, maxJSONLLineBytes, func(line []byte) {
-			parseTraceEventLine(line, pt, actionsByCall, &actionOrder, callStacks, seenConsole)
+			parseTraceEventLine(ord, line, pt, actionsByCall, &actionOrder, callStacks, seenConsole)
 		}, &pt.SkippedBigLines)
 		_ = rc.Close()
 		if err != nil {
@@ -291,7 +295,21 @@ type stackFrameRaw struct {
 	Function string `json:"function"`
 }
 
+func traceOrdinal(zipEntryName string) string {
+	base := path.Base(strings.ReplaceAll(zipEntryName, "\\", "/"))
+	ext := path.Ext(base)
+	return strings.TrimSuffix(base, ext)
+}
+
+func isVisualSnapshotLine(line []byte) bool {
+	return bytes.Contains(line, []byte(`"type":"frame-snapshot"`)) ||
+		bytes.Contains(line, []byte(`"type": "frame-snapshot"`)) ||
+		bytes.Contains(line, []byte(`"type":"screencast-frame"`)) ||
+		bytes.Contains(line, []byte(`"type": "screencast-frame"`))
+}
+
 func parseTraceEventLine(
+	ordinal string,
 	line []byte,
 	pt *ParsedTrace,
 	actionsByCall map[string]*ParsedAction,
@@ -299,10 +317,8 @@ func parseTraceEventLine(
 	callStacks map[string]stackLoc,
 	seenConsole map[string]bool,
 ) {
-	// Fast skip for high-volume non-failure visual events.
-	if bytes.Contains(line, []byte(`"frame-snapshot"`)) ||
-		bytes.Contains(line, []byte(`"screencast-frame"`)) ||
-		bytes.Contains(line, []byte(`"input"`)) {
+	// Fast skip for high-volume non-failure visual events (never match arbitrary substrings like "input").
+	if isVisualSnapshotLine(line) {
 		return
 	}
 
@@ -325,11 +341,12 @@ func parseTraceEventLine(
 		if cid == "" {
 			cid = fmt.Sprintf("anon@%d", len(*actionOrder)+1)
 		}
-		a, exists := actionsByCall[cid]
+		scopedKey := ordinal + ":" + cid
+		a, exists := actionsByCall[scopedKey]
 		if !exists {
-			a = &ParsedAction{CallID: cid}
-			actionsByCall[cid] = a
-			*actionOrder = append(*actionOrder, cid)
+			a = &ParsedAction{Ordinal: ordinal, CallID: cid}
+			actionsByCall[scopedKey] = a
+			*actionOrder = append(*actionOrder, scopedKey)
 		}
 		if ev.StartTime > 0 {
 			a.StartTime = ev.StartTime
@@ -353,7 +370,7 @@ func parseTraceEventLine(
 		if loc, ok := pickUserStackFrame(ev.Stack); ok {
 			a.File = loc.File
 			a.Line = loc.Line
-		} else if loc, ok := callStacks[cid]; ok {
+		} else if loc, ok := callStacks[scopedKey]; ok {
 			a.File = loc.File
 			a.Line = loc.Line
 		}
@@ -366,11 +383,12 @@ func parseTraceEventLine(
 		if ev.CallID == "" {
 			return
 		}
-		a, exists := actionsByCall[ev.CallID]
+		scopedKey := ordinal + ":" + ev.CallID
+		a, exists := actionsByCall[scopedKey]
 		if !exists {
-			a = &ParsedAction{CallID: ev.CallID}
-			actionsByCall[ev.CallID] = a
-			*actionOrder = append(*actionOrder, ev.CallID)
+			a = &ParsedAction{Ordinal: ordinal, CallID: ev.CallID}
+			actionsByCall[scopedKey] = a
+			*actionOrder = append(*actionOrder, scopedKey)
 		}
 		if ev.EndTime > 0 {
 			a.EndTime = ev.EndTime
@@ -476,7 +494,7 @@ func parseNetworkEventLine(line []byte, pt *ParsedTrace, resources map[string]*z
 	})
 }
 
-func parseStacksFile(f *zip.File, out map[string]stackLoc) error {
+func parseStacksFile(f *zip.File, ordinal string, out map[string]stackLoc) error {
 	if f.UncompressedSize64 > 4*1024*1024 {
 		return nil
 	}
@@ -498,8 +516,13 @@ func parseStacksFile(f *zip.File, out map[string]stackLoc) error {
 		if json.Unmarshal(entry, &pair) != nil || len(pair) < 2 {
 			continue
 		}
+		// Playwright v7+ serializes call metadata IDs as numbers (e.g. 12 -> "call@12");
+		// also tolerate string IDs for compatibility.
 		var callID string
-		if json.Unmarshal(pair[0], &callID) != nil || callID == "" {
+		var numID int64
+		if json.Unmarshal(pair[0], &numID) == nil {
+			callID = fmt.Sprintf("call@%d", numID)
+		} else if json.Unmarshal(pair[0], &callID) != nil || callID == "" {
 			continue
 		}
 		var frames [][]any
@@ -521,7 +544,7 @@ func parseStacksFile(f *zip.File, out map[string]stackLoc) error {
 			}
 			file := raw.Files[idx]
 			if !strings.Contains(file, "node_modules") {
-				out[callID] = stackLoc{File: pw.NormalizeSpecFile(file), Line: int(lineNum)}
+				out[ordinal+":"+callID] = stackLoc{File: pw.NormalizeSpecFile(file), Line: int(lineNum)}
 				break
 			}
 		}
@@ -662,7 +685,19 @@ func isBoilerplateHook(apiName, title string) bool {
 	if lAPI == "pw:api" {
 		return false
 	}
-	for _, prefix := range []string{"before hooks", "after hooks", "worker cleanup", "fixture:", "attach \""} {
+	for _, prefix := range []string{
+		"before hooks",
+		"after hooks",
+		"worker cleanup",
+		"fixture:",
+		"attach \"",
+		"browser.newcontext",
+		"browser.close",
+		"browsercontext.newpage",
+		"browsercontext.close",
+		"apirequestcontext.dispose",
+		"tracing.",
+	} {
 		if strings.HasPrefix(lTitle, prefix) || strings.HasPrefix(lAPI, prefix) {
 			return true
 		}

@@ -475,3 +475,86 @@ func TestHTTPBrokerConcurrencyAndPersistenceReload(t *testing.T) {
 		t.Fatalf("expected >=24 EWMA timing entries after reload, got %d", len(snap.Specs))
 	}
 }
+
+func TestBearerAuthMiddleware(t *testing.T) {
+	store, err := NewStore(StoreConfig{})
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	handler := NewHandlerWithAuth(store, "super-secret-token")
+
+	// /healthz must remain accessible without auth for GCP health checks.
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected /healthz 200 without auth, got %d", rec.Code)
+	}
+
+	// Unauthenticated client must get 401 on /v1/timings.
+	unauthClient := &Client{
+		BaseURL:    "https://broker.local",
+		HTTPClient: &http.Client{Transport: handlerTransport{handler: handler}},
+	}
+	if _, err := unauthClient.GetTimings(context.Background()); err == nil || !containsSubstring(err.Error(), "401") {
+		t.Fatalf("expected 401 error without token, got %v", err)
+	}
+
+	// Refuses to send bearer token over cleartext http:// to non-loopback host by default.
+	cleartextClient := &Client{
+		BaseURL:    "http://broker.example:8080",
+		AuthToken:  "super-secret-token",
+		HTTPClient: &http.Client{Transport: handlerTransport{handler: handler}},
+	}
+	if _, err := cleartextClient.GetTimings(context.Background()); err == nil || !containsSubstring(err.Error(), "insecure") {
+		t.Fatalf("expected insecure transport refusal for http:// non-loopback, got %v", err)
+	}
+
+	// Refuses HTTPS -> HTTP downgrade redirect when sending bearer token.
+	redirectHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://broker.example/v1/timings", http.StatusFound)
+	})
+	redirectClient := &Client{
+		BaseURL:    "https://broker.example",
+		AuthToken:  "super-secret-token",
+		HTTPClient: &http.Client{Transport: handlerTransport{handler: redirectHandler}},
+	}
+	if _, err := redirectClient.GetTimings(context.Background()); err == nil || !containsSubstring(err.Error(), "redirect") {
+		t.Fatalf("expected HTTPS->HTTP redirect refusal, got %v", err)
+	}
+
+	// Wrong token over HTTPS must get 401.
+	badClient := &Client{
+		BaseURL:    "https://broker.local",
+		AuthToken:  "wrong-token",
+		HTTPClient: &http.Client{Transport: handlerTransport{handler: handler}},
+	}
+	if _, err := badClient.GetTimings(context.Background()); err == nil || !containsSubstring(err.Error(), "401") {
+		t.Fatalf("expected 401 error with wrong token, got %v", err)
+	}
+
+	// Valid token succeeds over HTTPS and loopback HTTP.
+	for _, baseURL := range []string{"https://broker.local", "http://127.0.0.1:8080", "http://localhost:8080"} {
+		okClient := &Client{
+			BaseURL:    baseURL,
+			AuthToken:  "super-secret-token",
+			HTTPClient: &http.Client{Transport: handlerTransport{handler: handler}},
+		}
+		if _, err := okClient.GetTimings(context.Background()); err != nil {
+			t.Fatalf("expected authorized GetTimings to succeed for %s, got %v", baseURL, err)
+		}
+	}
+}
+
+func containsSubstring(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexString(s, sub) >= 0)
+}
+
+func indexString(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}

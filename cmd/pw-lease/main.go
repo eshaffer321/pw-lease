@@ -97,6 +97,32 @@ func defaultRunID() string {
 	return id
 }
 
+func defaultAuthToken() string {
+	return strings.TrimSpace(os.Getenv("PW_LEASE_TOKEN"))
+}
+
+// stringListFlag allows repeating a flag (e.g. --project=workspaces --project=chromium-workspace).
+type stringListFlag []string
+
+func (s *stringListFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringListFlag) Set(val string) error {
+	v := strings.TrimSpace(val)
+	if v != "" {
+		*s = append(*s, v)
+	}
+	return nil
+}
+
+func (s stringListFlag) Single() string {
+	if len(s) == 1 {
+		return s[0]
+	}
+	return ""
+}
+
 func splitDoubleDash(args []string) (flagArgs, extraArgs []string) {
 	for i, a := range args {
 		if a == "--" {
@@ -113,11 +139,16 @@ func cmdDiscover(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	fs.SetOutput(stderr)
 	pwCmd := fs.String("pw-cmd", defaultPlaywrightCmd(), "Playwright command prefix (e.g. 'npx playwright' or 'pnpm exec playwright')")
 	workDir := fs.String("work-dir", "", "Working directory for Playwright command")
-	project := fs.String("project", "", "Playwright --project filter")
+	var projects stringListFlag
+	fs.Var(&projects, "project", "Playwright --project filter (repeatable)")
 	grep := fs.String("grep", "", "Playwright --grep filter")
 	outPath := fs.String("out", "", "Write JSON manifest to file instead of stdout")
 	skipDeps := fs.Bool("skip-dependencies", true, "Exclude pure dependency/teardown project specs when registering with broker")
+	var depProjects stringListFlag
+	fs.Var(&depProjects, "dependency-projects", "Explicit dependency project names to mark when JSON reporter omits dependencies (repeatable/comma-separated)")
 	brokerURL := fs.String("broker", "", "Optional broker URL to register the discovered run via POST /v1/runs")
+	authToken := fs.String("auth-token", defaultAuthToken(), "Optional bearer token for broker auth (defaults to PW_LEASE_TOKEN)")
+	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow sending --auth-token over non-loopback http:// (not recommended outside private networks)")
 	runID := fs.String("run-id", defaultRunID(), "Run ID when registering with --broker")
 	shardTotal := fs.Int("shard-total", 1, "Planned shard count when registering with --broker")
 	maxBatch := fs.Int("max-batch-size", broker.DefaultMaxBatchSize, "Max batch size when registering with --broker")
@@ -130,10 +161,11 @@ func cmdDiscover(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	}
 	extraArgs = append(fs.Args(), extraArgs...)
 
+	singleProject := projects.Single()
 	cfg := pw.RunnerConfig{
 		CommandPrefix: pw.ParseCommandPrefix(*pwCmd),
 		WorkDir:       *workDir,
-		Project:       *project,
+		Projects:      projects,
 		Grep:          *grep,
 		ExtraArgs:     extraArgs,
 	}
@@ -143,6 +175,7 @@ func cmdDiscover(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		fmt.Fprintf(stderr, "discover error: %v\n", err)
 		return 1
 	}
+	manifest.MarkDependencyProjects(depProjects)
 
 	if *brokerURL != "" {
 		if strings.TrimSpace(*runID) == "" {
@@ -155,14 +188,15 @@ func cmdDiscover(ctx context.Context, args []string, stdout, stderr io.Writer) i
 			specs = append(specs, broker.RunSpecInput{
 				File:      s.File,
 				ExecPath:  s.ExecPath,
-				Project:   firstNonEmpty(s.Project, *project),
+				Project:   firstNonEmpty(s.Project, singleProject),
 				TestCount: s.TestCount,
 			})
 		}
-		client := broker.NewClient(*brokerURL)
+		client := broker.NewClientWithToken(*brokerURL, *authToken)
+		client.AllowInsecureHTTP = *allowInsecure
 		resp, err := client.CreateRun(ctx, broker.CreateRunRequest{
 			RunID:             *runID,
-			Project:           *project,
+			Project:           singleProject,
 			Specs:             specs,
 			ShardTotal:        *shardTotal,
 			MaxBatchSize:      *maxBatch,
@@ -207,14 +241,19 @@ func cmdSplit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	shardTotal := fs.Int("shard-total", 0, "Total number of shards (N)")
 	timingsPath := fs.String("timings", "", "Path to local EWMA timings JSON file (read + updated when --exec)")
 	brokerURL := fs.String("broker", "", "Optional broker URL to fetch/update EWMA timings")
+	authToken := fs.String("auth-token", defaultAuthToken(), "Optional bearer token for broker auth (defaults to PW_LEASE_TOKEN)")
+	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow sending --auth-token over non-loopback http://")
 	manifestPath := fs.String("manifest", "", "Pre-discovered manifest JSON file (auto-discovers if omitted)")
 	pwCmd := fs.String("pw-cmd", defaultPlaywrightCmd(), "Playwright command prefix")
 	workDir := fs.String("work-dir", "", "Working directory for Playwright")
-	project := fs.String("project", "", "Playwright --project filter")
+	var projects stringListFlag
+	fs.Var(&projects, "project", "Playwright --project filter (repeatable)")
 	grep := fs.String("grep", "", "Playwright --grep filter")
 	reporter := fs.String("reporter", "list,json", "Playwright --reporter value during --exec")
 	reportOut := fs.String("report-out", "", "Save Playwright JSON report to this path during --exec")
 	skipDeps := fs.Bool("skip-dependencies", true, "Exclude pure dependency/teardown project specs from bin-packing")
+	var depProjects stringListFlag
+	fs.Var(&depProjects, "dependency-projects", "Explicit dependency project names to exclude when JSON reporter omits dependencies (repeatable/comma-separated)")
 	execMode := fs.Bool("exec", false, "Execute playwright test once with assigned specs and update EWMA timings")
 	format := fs.String("format", "lines", "Output format when not using --exec: lines, args, or json")
 	alpha := fs.Float64("alpha", timing.DefaultAlpha, "EWMA smoothing factor (0 < alpha <= 1)")
@@ -230,10 +269,11 @@ func cmdSplit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 2
 	}
 
+	singleProject := projects.Single()
 	cfg := pw.RunnerConfig{
 		CommandPrefix: pw.ParseCommandPrefix(*pwCmd),
 		WorkDir:       *workDir,
-		Project:       *project,
+		Projects:      projects,
 		Grep:          *grep,
 		Reporter:      *reporter,
 		ExtraArgs:     extraArgs,
@@ -262,14 +302,19 @@ func cmdSplit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 	}
 
+	manifest.MarkDependencyProjects(depProjects)
+
 	// 2. Load EWMA timings from local file and/or broker.
 	tStore, err := timing.LoadFile(*timingsPath, *alpha)
 	if err != nil {
 		fmt.Fprintf(stderr, "split error: load timings: %v\n", err)
 		return 1
 	}
+	var bClient *broker.Client
 	if *brokerURL != "" {
-		snap, err := broker.NewClient(*brokerURL).GetTimings(ctx)
+		bClient = broker.NewClientWithToken(*brokerURL, *authToken)
+		bClient.AllowInsecureHTTP = *allowInsecure
+		snap, err := bClient.GetTimings(ctx)
 		if err != nil {
 			fmt.Fprintf(stderr, "split warning: failed to fetch timings from broker %s (continuing with local/default): %v\n", *brokerURL, err)
 		} else {
@@ -282,7 +327,7 @@ func cmdSplit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	items := make([]timing.SpecItem, 0, len(shardable))
 	knownCount := 0
 	for _, s := range shardable {
-		proj := firstNonEmpty(s.Project, *project)
+		proj := firstNonEmpty(s.Project, singleProject)
 		est, known := tStore.EstimateMs(proj, s.File)
 		if known {
 			knownCount++
@@ -394,7 +439,7 @@ func cmdSplit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		for _, o := range res.SpecOutcomes {
 			obs = append(obs, timing.Observation{
 				File:       o.File,
-				Project:    firstNonEmpty(o.Project, *project),
+				Project:    firstNonEmpty(o.Project, singleProject),
 				DurationMs: o.DurationMs,
 				Status:     o.Status,
 			})
@@ -410,8 +455,8 @@ func cmdSplit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 				fmt.Fprintf(stderr, "split warning: failed saving timings to %s: %v\n", *timingsPath, saveErr)
 			}
 		}
-		if *brokerURL != "" {
-			if _, postErr := broker.NewClient(*brokerURL).PostTimings(ctx, obs); postErr != nil {
+		if bClient != nil {
+			if _, postErr := bClient.PostTimings(ctx, obs); postErr != nil {
 				fmt.Fprintf(stderr, "split warning: failed posting timings to broker: %v\n", postErr)
 			}
 		}
@@ -424,6 +469,7 @@ func cmdBroker(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs := flag.NewFlagSet("broker", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", ":8080", "HTTP listen address")
+	authToken := fs.String("auth-token", defaultAuthToken(), "Optional bearer token required on /v1/* endpoints (defaults to PW_LEASE_TOKEN)")
 	stateFile := fs.String("state-file", "", "Optional JSON file path for broker run + timing persistence")
 	timingsFile := fs.String("timings-file", "", "Optional JSON file path for EWMA timings persistence")
 	leaseTTL := fs.Duration("default-lease-ttl", broker.DefaultLeaseTTL, "Default lease TTL for crash recovery")
@@ -448,13 +494,18 @@ func cmdBroker(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           broker.NewHandler(store),
+		Handler:           broker.NewHandlerWithAuth(store, *authToken),
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	authState := "disabled"
+	if strings.TrimSpace(*authToken) != "" {
+		authState = "enabled"
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		fmt.Fprintf(stderr, "pw-lease broker listening on %s (state=%q, timings=%q)\n", *addr, *stateFile, *timingsFile)
+		fmt.Fprintf(stderr, "pw-lease broker listening on %s (auth=%s, state=%q, timings=%q)\n", *addr, authState, *stateFile, *timingsFile)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 			return
@@ -483,6 +534,8 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	brokerURL := fs.String("broker", "", "Broker HTTP base URL (required)")
+	authToken := fs.String("auth-token", defaultAuthToken(), "Optional bearer token for broker auth (defaults to PW_LEASE_TOKEN)")
+	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow sending --auth-token over non-loopback http://")
 	runID := fs.String("run-id", defaultRunID(), "Run ID (defaults to GITHUB_RUN_ID-GITHUB_RUN_ATTEMPT)")
 	workerID := fs.String("worker-id", defaultWorkerID(), "Unique shard/worker identifier")
 	maxBatch := fs.Int("max-batch-size", 0, "Optional worker batch size cap (0 = broker default)")
@@ -493,9 +546,12 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	ffThresh := fs.Int("fail-fast-threshold", broker.DefaultFailFastThreshold, "Fail-fast threshold (used with --auto-discover)")
 	ffMinShards := fs.Int("fail-fast-min-shards", broker.DefaultFailFastMinShards, "Fail-fast min shards (used with --auto-discover)")
 	skipDeps := fs.Bool("skip-dependencies", true, "Exclude pure dependency/teardown project specs during --auto-discover")
+	var depProjects stringListFlag
+	fs.Var(&depProjects, "dependency-projects", "Explicit dependency project names to exclude during --auto-discover (repeatable/comma-separated)")
 	pwCmd := fs.String("pw-cmd", defaultPlaywrightCmd(), "Playwright command prefix")
 	workDir := fs.String("work-dir", "", "Working directory for Playwright")
-	project := fs.String("project", "", "Playwright --project filter")
+	var projects stringListFlag
+	fs.Var(&projects, "project", "Playwright --project filter (repeatable)")
 	grep := fs.String("grep", "", "Playwright --grep filter")
 	reporter := fs.String("reporter", "list,json", "Playwright --reporter flag")
 	reportDir := fs.String("report-dir", "", "Optional directory to save per-batch JSON reports")
@@ -510,11 +566,13 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	client := broker.NewClient(*brokerURL)
+	singleProject := projects.Single()
+	client := broker.NewClientWithToken(*brokerURL, *authToken)
+	client.AllowInsecureHTTP = *allowInsecure
 	cfg := pw.RunnerConfig{
 		CommandPrefix: pw.ParseCommandPrefix(*pwCmd),
 		WorkDir:       *workDir,
-		Project:       *project,
+		Projects:      projects,
 		Grep:          *grep,
 		Reporter:      *reporter,
 		ExtraArgs:     extraArgs,
@@ -528,19 +586,20 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "run auto-discover error: %v\n", err)
 			return 1
 		}
+		manifest.MarkDependencyProjects(depProjects)
 		shardable := manifest.ShardableSpecs(*skipDeps)
 		specs := make([]broker.RunSpecInput, 0, len(shardable))
 		for _, s := range shardable {
 			specs = append(specs, broker.RunSpecInput{
 				File:      s.File,
 				ExecPath:  s.ExecPath,
-				Project:   firstNonEmpty(s.Project, *project),
+				Project:   firstNonEmpty(s.Project, singleProject),
 				TestCount: s.TestCount,
 			})
 		}
 		_, err = client.CreateRun(ctx, broker.CreateRunRequest{
 			RunID:             *runID,
-			Project:           *project,
+			Project:           singleProject,
 			Specs:             specs,
 			ShardTotal:        *shardTotal,
 			MaxBatchSize:      *maxBatch,
@@ -619,7 +678,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			anyFailed = true
 		}
 
-		results := buildBatchBrokerResults(lease.Specs, res, *project)
+		results := buildBatchBrokerResults(lease.Specs, res, singleProject)
 		comp, err := client.Complete(ctx, *runID, broker.CompleteRequest{
 			LeaseID:         lease.LeaseID,
 			WorkerID:        *workerID,
@@ -801,6 +860,8 @@ func cmdReport(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	outPath := fs.String("out", "", "Write PR Markdown summary to file (prints to stdout if empty)")
 	jsonOut := fs.String("json-out", "", "Optional path to write structured aggregated JSON summary")
 	brokerURL := fs.String("broker", "", "Optional broker URL to fetch run summary telemetry")
+	authToken := fs.String("auth-token", defaultAuthToken(), "Optional bearer token for broker auth (defaults to PW_LEASE_TOKEN)")
+	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow sending --auth-token over non-loopback http://")
 	runID := fs.String("run-id", defaultRunID(), "Run ID when fetching telemetry from --broker")
 	brokerSummaryFile := fs.String("broker-summary", "", "Optional local JSON file containing a broker RunSummary")
 	maxPktBytes := fs.Int("max-packet-bytes", trace.DefaultMaxPacketBytes, "Max bytes per failure packet (default 2048)")
@@ -837,7 +898,9 @@ func cmdReport(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 		brokerSum = &s
 	} else if *brokerURL != "" && *runID != "" {
-		s, err := broker.NewClient(*brokerURL).Summary(ctx, *runID)
+		bc := broker.NewClientWithToken(*brokerURL, *authToken)
+		bc.AllowInsecureHTTP = *allowInsecure
+		s, err := bc.Summary(ctx, *runID)
 		if err != nil {
 			fmt.Fprintf(stderr, "report warning: could not fetch broker summary: %v\n", err)
 		} else {

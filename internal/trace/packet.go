@@ -398,14 +398,45 @@ func selectLastActions(actions []ParsedAction, limit int) []ActionSummary {
 	if len(actions) == 0 || limit <= 0 {
 		return nil
 	}
-	// Prefer non-hook actions, but always retain hooks that actually errored.
+	// Detect explicit teardown boundary (`After Hooks` / `Worker Cleanup`) so post-failure
+	// automatic screenshots/cleanup do not crowd out the failing action, while preserving
+	// legitimate user actions after a caught error.
+	teardownStart := 0.0
+	for _, a := range actions {
+		if isTeardownBoundary(a.APIName, a.Title) && a.StartTime > 0 {
+			if teardownStart == 0 || a.StartTime < teardownStart {
+				teardownStart = a.StartTime
+			}
+		}
+	}
+
+	// Prefer non-hook actions, but always retain hooks/teardown steps that actually errored.
 	filtered := make([]ParsedAction, 0, len(actions))
 	for _, a := range actions {
 		if a.IsHook && a.Error == "" {
 			continue
 		}
+		if teardownStart > 0 && a.Error == "" && a.StartTime >= teardownStart {
+			continue
+		}
 		if a.APIName == "" && a.Title == "" {
 			continue
+		}
+		// Collapse adjacent duplicate entries ONLY when emitted by different trace streams
+		// (e.g. test.trace step wrapping 0-trace.trace browser call) at overlapping timestamps.
+		if n := len(filtered); n > 0 {
+			prev := &filtered[n-1]
+			dt := a.StartTime - prev.StartTime
+			if dt < 0 {
+				dt = -dt
+			}
+			if prev.Ordinal != "" && a.Ordinal != "" && prev.Ordinal != a.Ordinal &&
+				dt <= 50 && formatActionLabel(*prev) == formatActionLabel(a) && prev.Error == a.Error {
+				if a.DurationMs > prev.DurationMs {
+					prev.DurationMs = a.DurationMs
+				}
+				continue
+			}
 		}
 		filtered = append(filtered, a)
 	}
@@ -426,6 +457,17 @@ func selectLastActions(actions []ParsedAction, limit int) []ActionSummary {
 		})
 	}
 	return out
+}
+
+func isTeardownBoundary(apiName, title string) bool {
+	lAPI := strings.ToLower(strings.TrimSpace(apiName))
+	lTitle := strings.ToLower(strings.TrimSpace(title))
+	for _, prefix := range []string{"after hooks", "worker cleanup"} {
+		if strings.HasPrefix(lTitle, prefix) || strings.HasPrefix(lAPI, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func formatActionLabel(a ParsedAction) string {

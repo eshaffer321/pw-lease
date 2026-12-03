@@ -276,3 +276,69 @@ func TestEndToEndCLIDiscoverSplitRunParseTraceReport(t *testing.T) {
 		t.Fatalf("unexpected summary JSON counts: %v", parsedJSON)
 	}
 }
+
+func TestCLIBearerAuthTokenFlagAndEnv(t *testing.T) {
+	dir := t.TempDir()
+	traceZip := filepath.Join(dir, "trace.zip")
+	createMiniZip(t, traceZip)
+	fakePW := createFakePlaywrightScript(t, dir, traceZip)
+
+	store, err := broker.NewStore(broker.StoreConfig{})
+	if err != nil {
+		t.Fatalf("broker.NewStore: %v", err)
+	}
+	prevTransport := broker.DefaultTransport
+	broker.DefaultTransport = cliHandlerTransport{handler: broker.NewHandlerWithAuth(store, "ci-secret-123")}
+	defer func() { broker.DefaultTransport = prevTransport }()
+
+	// Without token, `discover --broker` fails with 401.
+	var out, errOut bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"discover",
+		"--pw-cmd", fakePW,
+		"--work-dir", dir,
+		"--project", "ui",
+		"--broker", "https://broker.local",
+		"--run-id", "auth-run-1",
+	}, &out, &errOut)
+	if code == 0 || !strings.Contains(errOut.String(), "401") {
+		t.Fatalf("expected 401 failure without auth token, code=%d stderr=%s", code, errOut.String())
+	}
+
+	// With PW_LEASE_TOKEN env var, `discover --broker` succeeds over HTTPS.
+	t.Setenv("PW_LEASE_TOKEN", "ci-secret-123")
+	out.Reset()
+	errOut.Reset()
+	code = runCLI(context.Background(), []string{
+		"discover",
+		"--pw-cmd", fakePW,
+		"--work-dir", dir,
+		"--project", "ui",
+		"--broker", "https://broker.local",
+		"--run-id", "auth-run-1",
+	}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("expected discover with PW_LEASE_TOKEN to succeed, code=%d stderr=%s", code, errOut.String())
+	}
+
+	// With explicit --auth-token flag overriding env, `run` executes cleanly.
+	t.Setenv("PW_LEASE_TOKEN", "wrong-env-token")
+	out.Reset()
+	errOut.Reset()
+	code = runCLI(context.Background(), []string{
+		"run",
+		"--broker", "https://broker.local",
+		"--auth-token", "ci-secret-123",
+		"--run-id", "auth-run-1",
+		"--worker-id", "shard-auth",
+		"--pw-cmd", fakePW,
+		"--work-dir", dir,
+		"--project", "ui",
+	}, &out, &errOut)
+	if code != 1 {
+		t.Fatalf("expected run exit 1 (from fail.spec.ts, not auth error), got %d: %s", code, errOut.String())
+	}
+	if strings.Contains(errOut.String(), "401") {
+		t.Fatalf("run hit unexpected 401 with valid --auth-token: %s", errOut.String())
+	}
+}

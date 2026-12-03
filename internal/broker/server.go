@@ -1,14 +1,22 @@
 package broker
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 )
 
 // NewHandler wires the broker HTTP+JSON routes using Go 1.22+ ServeMux routing.
 func NewHandler(store *Store) http.Handler {
+	return NewHandlerWithAuth(store, "")
+}
+
+// NewHandlerWithAuth wires the broker HTTP+JSON routes and, when authToken is non-empty,
+// requires `Authorization: Bearer <authToken>` on all `/v1/*` endpoints (leaving `/healthz` open).
+func NewHandlerWithAuth(store *Store, authToken string) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -91,7 +99,24 @@ func NewHandler(store *Store) http.Handler {
 		writeJSON(w, http.StatusOK, TimingUpdateResponse{Updated: n})
 	})
 
-	return mux
+	token := strings.TrimSpace(authToken)
+	if token == "" {
+		return mux
+	}
+	expected := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		got := []byte(strings.TrimSpace(r.Header.Get("Authorization")))
+		if len(got) != len(expected) || subtle.ConstantTimeCompare(got, expected) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="pw-lease"`)
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func decodeJSON(body io.Reader, dst any) error {

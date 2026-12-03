@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -19,19 +20,28 @@ var DefaultTransport http.RoundTripper
 
 // Client talks to a running `pw-lease broker` HTTP server.
 type Client struct {
-	BaseURL    string
-	HTTPClient *http.Client
+	BaseURL           string
+	AuthToken         string
+	AllowInsecureHTTP bool
+	HTTPClient        *http.Client
 }
 
 // NewClient constructs a broker HTTP client with sensible defaults.
 func NewClient(baseURL string) *Client {
-	return &Client{
-		BaseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		HTTPClient: &http.Client{
-			Timeout:   30 * time.Second,
-			Transport: DefaultTransport,
-		},
+	return NewClientWithToken(baseURL, "")
+}
+
+// NewClientWithToken constructs a broker HTTP client that attaches `Authorization: Bearer <token>` when non-empty.
+func NewClientWithToken(baseURL, authToken string) *Client {
+	c := &Client{
+		BaseURL:   strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		AuthToken: strings.TrimSpace(authToken),
 	}
+	c.HTTPClient = &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: DefaultTransport,
+	}
+	return c
 }
 
 func (c *Client) CreateRun(ctx context.Context, req CreateRunRequest) (CreateRunResponse, error) {
@@ -86,10 +96,35 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	tok := strings.TrimSpace(c.AuthToken)
+	if tok != "" {
+		if err := c.validateTokenTransport(req.URL); err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 
 	hc := c.HTTPClient
 	if hc == nil {
 		hc = http.DefaultClient
+	}
+	if tok != "" {
+		// Copy client with a CheckRedirect guard so Authorization is never forwarded across an HTTPS->HTTP downgrade.
+		hcCopy := *hc
+		prevCheck := hc.CheckRedirect
+		hcCopy.CheckRedirect = func(redirectReq *http.Request, via []*http.Request) error {
+			if err := c.validateTokenTransport(redirectReq.URL); err != nil {
+				return fmt.Errorf("refusing redirect with bearer token: %w", err)
+			}
+			if prevCheck != nil {
+				return prevCheck(redirectReq, via)
+			}
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			return nil
+		}
+		hc = &hcCopy
 	}
 	res, err := hc.Do(req)
 	if err != nil {
@@ -110,4 +145,23 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 		}
 	}
 	return nil
+}
+
+func (c *Client) validateTokenTransport(u *url.URL) error {
+	if c.AllowInsecureHTTP || u == nil {
+		return nil
+	}
+	if strings.EqualFold(u.Scheme, "https") || isLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	return fmt.Errorf("refusing to send bearer token over insecure %s:// to non-loopback host %q (use https:// or set AllowInsecureHTTP/--allow-insecure-http)", u.Scheme, u.Hostname())
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }

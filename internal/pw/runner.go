@@ -21,6 +21,8 @@ type RunnerConfig struct {
 	WorkDir string
 	// Project optionally scopes execution via `--project=<Project>`.
 	Project string
+	// Projects optionally scopes execution via repeated `--project=<p>` flags (merged with Project).
+	Projects []string
 	// Grep optionally scopes execution via `--grep=<Grep>`.
 	Grep string
 	// Reporter overrides the `--reporter` flag passed during test execution (defaults to "list,json").
@@ -100,8 +102,8 @@ func Discover(ctx context.Context, cfg RunnerConfig) (*Manifest, *JSONReport, er
 
 	args := append([]string{}, prefix[1:]...)
 	args = append(args, "test", "--list", "--reporter=json")
-	if cfg.Project != "" {
-		args = append(args, "--project="+cfg.Project)
+	for _, p := range cfg.effectiveProjects() {
+		args = append(args, "--project="+p)
 	}
 	if cfg.Grep != "" {
 		args = append(args, "--grep="+cfg.Grep)
@@ -110,7 +112,7 @@ func Discover(ctx context.Context, cfg RunnerConfig) (*Manifest, *JSONReport, er
 
 	cmd := exec.CommandContext(ctx, prefix[0], args...)
 	cmd.Dir = cfg.WorkDir
-	cmd.Env = mergeEnv(os.Environ(), cfg.Env, "PLAYWRIGHT_JSON_OUTPUT_NAME="+reportFile)
+	cmd.Env = mergeEnv(os.Environ(), cfg.Env, jsonOutputEnvVars(reportFile)...)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -181,8 +183,8 @@ func RunSpecs(ctx context.Context, cfg RunnerConfig, specPaths []string, reportO
 
 	args := append([]string{}, prefix[1:]...)
 	args = append(args, "test", "--reporter="+reporter)
-	if cfg.Project != "" {
-		args = append(args, "--project="+cfg.Project)
+	for _, p := range cfg.effectiveProjects() {
+		args = append(args, "--project="+p)
 	}
 	if cfg.Grep != "" {
 		args = append(args, "--grep="+cfg.Grep)
@@ -192,7 +194,7 @@ func RunSpecs(ctx context.Context, cfg RunnerConfig, specPaths []string, reportO
 
 	cmd := exec.CommandContext(ctx, prefix[0], args...)
 	cmd.Dir = cfg.WorkDir
-	cmd.Env = mergeEnv(os.Environ(), cfg.Env, "PLAYWRIGHT_JSON_OUTPUT_NAME="+reportPath)
+	cmd.Env = mergeEnv(os.Environ(), cfg.Env, jsonOutputEnvVars(reportPath)...)
 
 	if cfg.Stdout != nil {
 		cmd.Stdout = cfg.Stdout
@@ -241,6 +243,35 @@ func RunSpecs(ctx context.Context, cfg RunnerConfig, specPaths []string, reportO
 	}
 
 	return res, nil
+}
+
+func (cfg RunnerConfig) effectiveProjects() []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	add(cfg.Project)
+	for _, p := range cfg.Projects {
+		add(p)
+	}
+	return out
+}
+
+// jsonOutputEnvVars sets all Playwright JSON reporter path env vars so Playwright >=1.44
+// (which prioritizes PLAYWRIGHT_JSON_OUTPUT_FILE) and older versions (PLAYWRIGHT_JSON_OUTPUT_NAME)
+// both write deterministically to reportPath regardless of pre-existing CI env vars.
+func jsonOutputEnvVars(reportPath string) []string {
+	return []string{
+		"PLAYWRIGHT_JSON_OUTPUT_FILE=" + reportPath,
+		"PLAYWRIGHT_JSON_OUTPUT_NAME=" + reportPath,
+		"PLAYWRIGHT_JSON_OUTPUT_DIR=" + filepath.Dir(reportPath),
+	}
 }
 
 func mergeEnv(base []string, extra []string, overrides ...string) []string {
