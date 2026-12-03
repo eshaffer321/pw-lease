@@ -296,3 +296,59 @@ func TestRealPlaywright152TraceZipFormat(t *testing.T) {
 		t.Fatalf("expected post-caught-error page.goto preserved, got %+v", caughtPkt.LastActions)
 	}
 }
+
+func TestPlaywright164TraceV10FileResourceGroupAndPairedActions(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "pw164-trace.zip")
+
+	// Trace v9/v10 (Playwright 1.63+/1.64):
+	// - response.content._file replaces _sha1
+	// - group: "configuration" marks setup/teardown boilerplate hooks
+	// - paired test.trace + 0-trace.trace actions collapse cleanly
+	// - internal:testid=[data-testid="..."s] cleans to testid=...
+	testTrace := strings.Join([]string{
+		`{"version":10,"type":"context-options","origin":"testRunner","browserName":""}`,
+		`{"type":"before","callId":"call@1","startTime":10,"class":"Test","method":"step","title":"Setup fixture","group":"configuration"}`,
+		`{"type":"after","callId":"call@1","endTime":20}`,
+		`{"type":"before","callId":"call@2","startTime":100,"class":"Test","method":"step","title":"Navigate to \"/onboarding\""}`,
+		`{"type":"after","callId":"call@2","endTime":820}`,
+		`{"type":"before","callId":"call@3","startTime":900,"class":"Test","method":"step","title":"Expect \"toBeVisible\""}`,
+		`{"type":"after","callId":"call@3","endTime":3920,"error":{"name":"Error","message":"expect(locator).toBeVisible() failed"}}`,
+	}, "\n") + "\n"
+
+	browserTrace := strings.Join([]string{
+		`{"version":10,"type":"context-options","origin":"library","browserName":"chromium"}`,
+		`{"type":"before","callId":"call@1","startTime":105,"class":"Frame","method":"goto","params":{"url":"/onboarding"}}`,
+		`{"type":"after","callId":"call@1","endTime":788}`,
+		`{"type":"before","callId":"call@2","startTime":904,"class":"Frame","method":"expect","title":"Expect \"toBeVisible\"","params":{"selector":"internal:testid=[data-testid=\"pw-lease-smoke\"s]"}}`,
+		`{"type":"after","callId":"call@2","endTime":3914,"error":{"name":"Error","message":"expect(locator).toBeVisible() failed"}}`,
+	}, "\n") + "\n"
+
+	networkTrace := `{"type":"resource-snapshot","snapshot":{"time":120,"request":{"method":"POST","url":"http://localhost:3000/api/trpc/envelope.create"},"response":{"status":500,"content":{"mimeType":"application/json","_file":"resp-500.json"}}}}` + "\n"
+
+	buildSyntheticTraceZip(t, zipPath, map[string]string{
+		"test.trace":              testTrace,
+		"0-trace.trace":           browserTrace,
+		"0-trace.network":         networkTrace,
+		"resources/resp-500.json": `{"error":"v10 _file resource body"}`,
+	})
+
+	pt, err := ParseZipFile(zipPath)
+	if err != nil {
+		t.Fatalf("ParseZipFile: %v", err)
+	}
+	if len(pt.FailedNetwork) != 1 || !strings.Contains(pt.FailedNetwork[0].BodySnippet, "v10 _file resource body") {
+		t.Fatalf("expected _file resource body parsed, got %+v", pt.FailedNetwork)
+	}
+
+	pkt := BuildPacket(pt, PacketOptions{Retries: 1})
+	if len(pkt.LastActions) != 2 {
+		t.Fatalf("expected 2 collapsed actions (excluding group=configuration and deduplicating paired test/browser steps), got %+v", pkt.LastActions)
+	}
+	if !strings.Contains(pkt.LastActions[0].Label, "/onboarding") {
+		t.Fatalf("expected /onboarding action first, got %+v", pkt.LastActions[0])
+	}
+	if pkt.LastActions[1].Label != `Expect "toBeVisible" (testid=pw-lease-smoke)` || !pkt.LastActions[1].Failed {
+		t.Fatalf("expected cleaned testid label on failing action, got %+v", pkt.LastActions[1])
+	}
+}

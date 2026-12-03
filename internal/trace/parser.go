@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/url"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -279,6 +280,8 @@ type traceLineRaw struct {
 	Method      string          `json:"method"`
 	APIName     string          `json:"apiName"`
 	Title       string          `json:"title"`
+	Subtitle    string          `json:"subtitle"`
+	Group       string          `json:"group"`
 	BrowserName string          `json:"browserName"`
 	MessageType string          `json:"messageType"`
 	Text        string          `json:"text"`
@@ -377,7 +380,7 @@ func parseTraceEventLine(
 		if msg := extractErrorMessage(ev.Error); msg != "" {
 			a.Error = msg
 		}
-		a.IsHook = isBoilerplateHook(a.APIName, a.Title)
+		a.IsHook = isBoilerplateHook(a.APIName, a.Title, ev.Group)
 
 	case "after":
 		if ev.CallID == "" {
@@ -460,6 +463,7 @@ func parseNetworkEventLine(line []byte, pt *ParsedTrace, resources map[string]*z
 					MimeType string `json:"mimeType"`
 					Text     string `json:"text"`
 					SHA1     string `json:"_sha1"`
+					File     string `json:"_file"`
 				} `json:"content"`
 			} `json:"response"`
 		} `json:"snapshot"`
@@ -478,8 +482,12 @@ func parseNetworkEventLine(line []byte, pt *ParsedTrace, resources map[string]*z
 	}
 
 	body := strings.TrimSpace(raw.Snapshot.Response.Content.Text)
-	if body == "" && raw.Snapshot.Response.Content.SHA1 != "" && isTextualMime(raw.Snapshot.Response.Content.MimeType) {
-		body = readZipResourceSnippet(resources, raw.Snapshot.Response.Content.SHA1)
+	resRef := strings.TrimSpace(raw.Snapshot.Response.Content.File)
+	if resRef == "" {
+		resRef = strings.TrimSpace(raw.Snapshot.Response.Content.SHA1)
+	}
+	if body == "" && resRef != "" && isTextualMime(raw.Snapshot.Response.Content.MimeType) {
+		body = readZipResourceSnippet(resources, resRef)
 	}
 
 	pt.FailedNetwork = append(pt.FailedNetwork, ParsedNetworkFailure{
@@ -600,8 +608,11 @@ func extractActionTarget(params json.RawMessage) string {
 	}
 }
 
+var testidAttrRe = regexp.MustCompile(`internal:testid=\[data-testid=["']([^"']+)["'][si]?\]`)
+
 func cleanSelector(sel string) string {
 	sel = strings.TrimSpace(sel)
+	sel = testidAttrRe.ReplaceAllString(sel, "testid=$1")
 	sel = strings.ReplaceAll(sel, "internal:role=", "role=")
 	sel = strings.ReplaceAll(sel, "internal:testid=", "testid=")
 	sel = strings.ReplaceAll(sel, "internal:text=", "text=")
@@ -679,7 +690,10 @@ func addConsoleError(pt *ParsedTrace, seen map[string]bool, raw string) {
 	pt.ConsoleErrors = append(pt.ConsoleErrors, clean)
 }
 
-func isBoilerplateHook(apiName, title string) bool {
+func isBoilerplateHook(apiName, title, group string) bool {
+	if strings.EqualFold(strings.TrimSpace(group), "configuration") {
+		return true
+	}
 	lAPI := strings.ToLower(apiName)
 	lTitle := strings.ToLower(title)
 	if lAPI == "pw:api" {

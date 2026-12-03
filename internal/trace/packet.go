@@ -422,21 +422,13 @@ func selectLastActions(actions []ParsedAction, limit int) []ActionSummary {
 		if a.APIName == "" && a.Title == "" {
 			continue
 		}
-		// Collapse adjacent duplicate entries ONLY when emitted by different trace streams
-		// (e.g. test.trace step wrapping 0-trace.trace browser call) at overlapping timestamps.
-		if n := len(filtered); n > 0 {
-			prev := &filtered[n-1]
-			dt := a.StartTime - prev.StartTime
-			if dt < 0 {
-				dt = -dt
-			}
-			if prev.Ordinal != "" && a.Ordinal != "" && prev.Ordinal != a.Ordinal &&
-				dt <= 50 && formatActionLabel(*prev) == formatActionLabel(a) && prev.Error == a.Error {
-				if a.DurationMs > prev.DurationMs {
-					prev.DurationMs = a.DurationMs
-				}
-				continue
-			}
+		// Collapse paired wrapper/browser entries emitted by different trace streams
+		// (e.g. test.trace `Navigate to "/x"` wrapping 0-trace.trace `Frame.goto (/x)`,
+		// or `Expect "toBeVisible"` wrapping `Expect "toBeVisible" (testid=...)`) at overlapping timestamps.
+		if n := len(filtered); n > 0 && isPairedCrossStreamAction(filtered[n-1], a) {
+			merged := mergePairedAction(filtered[n-1], a)
+			filtered[n-1] = merged
+			continue
 		}
 		filtered = append(filtered, a)
 	}
@@ -457,6 +449,66 @@ func selectLastActions(actions []ParsedAction, limit int) []ActionSummary {
 		})
 	}
 	return out
+}
+
+func isPairedCrossStreamAction(prev, cur ParsedAction) bool {
+	if prev.Ordinal == "" || cur.Ordinal == "" || prev.Ordinal == cur.Ordinal {
+		return false
+	}
+	if (prev.Error != "") != (cur.Error != "") {
+		return false
+	}
+	dt := cur.StartTime - prev.StartTime
+	if dt < 0 {
+		dt = -dt
+	}
+	if dt > 100 {
+		return false
+	}
+	lPrev := formatActionLabel(prev)
+	lCur := formatActionLabel(cur)
+	if lPrev == lCur {
+		return true
+	}
+	if strings.HasPrefix(lCur, lPrev+" (") || strings.HasPrefix(lPrev, lCur+" (") {
+		return true
+	}
+	// Match wrapper step mentioning the same target (e.g. `Navigate to "/onboarding"` + `Frame.goto (/onboarding)`).
+	if cur.Target != "" && strings.Contains(lPrev, cur.Target) {
+		return true
+	}
+	if prev.Target != "" && strings.Contains(lCur, prev.Target) {
+		return true
+	}
+	return false
+}
+
+func mergePairedAction(prev, cur ParsedAction) ParsedAction {
+	// Prefer the entry with richer target/selector detail; preserve max duration and error/location.
+	best := prev
+	if (cur.Target != "" && prev.Target == "") || (cur.Target != "" && len(formatActionLabel(cur)) > len(formatActionLabel(prev))) {
+		best = cur
+	}
+	if cur.DurationMs > best.DurationMs {
+		best.DurationMs = cur.DurationMs
+	}
+	if prev.DurationMs > best.DurationMs {
+		best.DurationMs = prev.DurationMs
+	}
+	if best.Error == "" {
+		best.Error = cur.Error
+	}
+	if best.Error == "" {
+		best.Error = prev.Error
+	}
+	if best.File == "" {
+		if cur.File != "" {
+			best.File, best.Line = cur.File, cur.Line
+		} else if prev.File != "" {
+			best.File, best.Line = prev.File, prev.Line
+		}
+	}
+	return best
 }
 
 func isTeardownBoundary(apiName, title string) bool {

@@ -857,6 +857,8 @@ func cmdReport(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.SetOutput(stderr)
 	reportsFlag := fs.String("reports", "", "Comma-separated Playwright JSON report paths or glob patterns")
 	traceBaseDir := fs.String("trace-base-dir", "", "Optional base directory for resolving relative trace.zip paths")
+	var depProjects stringListFlag
+	fs.Var(&depProjects, "dependency-projects", "Explicit dependency project names to deduplicate across shards (repeatable/comma-separated)")
 	outPath := fs.String("out", "", "Write PR Markdown summary to file (prints to stdout if empty)")
 	jsonOut := fs.String("json-out", "", "Optional path to write structured aggregated JSON summary")
 	brokerURL := fs.String("broker", "", "Optional broker URL to fetch run summary telemetry")
@@ -909,13 +911,14 @@ func cmdReport(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	}
 
 	opts := report.AggregateOptions{
-		ReportPaths:       reportPaths,
-		TraceBaseDir:      *traceBaseDir,
-		MaxPacketBytes:    *maxPktBytes,
-		MaxFailurePackets: *maxFailures,
-		Marker:            *marker,
-		Title:             *title,
-		BrokerSummary:     brokerSum,
+		ReportPaths:        reportPaths,
+		TraceBaseDir:       *traceBaseDir,
+		DependencyProjects: depProjects,
+		MaxPacketBytes:     *maxPktBytes,
+		MaxFailurePackets:  *maxFailures,
+		Marker:             *marker,
+		Title:              *title,
+		BrokerSummary:      brokerSum,
 	}
 
 	agg, err := report.Aggregate(opts)

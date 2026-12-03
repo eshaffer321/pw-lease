@@ -210,3 +210,29 @@ func TestResolveTracePathCrossRunnerArtifacts(t *testing.T) {
 		t.Fatalf("expected empty result for ambiguous trace match, got %q", gotAmbiguous)
 	}
 }
+
+func TestAggregateExplicitDependencyProjectsDeduplication(t *testing.T) {
+	dir := t.TempDir()
+	shard1 := filepath.Join(dir, "shard-1.json")
+	shard2 := filepath.Join(dir, "shard-2.json")
+
+	// Simulates Playwright JSONReporter omitting `dependencies` from config.projects.
+	s1 := `{"config":{"rootDir":"/repo/tests","projects":[{"name":"workspace-setup"},{"name":"ui"}]},"stats":{"duration":1000},"suites":[{"title":"auth.setup.ts","file":"auth.setup.ts","specs":[{"title":"login","file":"auth.setup.ts","tests":[{"projectName":"workspace-setup","status":"expected","results":[{"status":"passed","duration":500}]}]}]},{"title":"a.spec.ts","file":"a.spec.ts","specs":[{"title":"a","file":"a.spec.ts","tests":[{"projectName":"ui","status":"expected","results":[{"status":"passed","duration":500}]}]}]}]}`
+	s2 := `{"config":{"rootDir":"/repo/tests","projects":[{"name":"workspace-setup"},{"name":"ui"}]},"stats":{"duration":1000},"suites":[{"title":"auth.setup.ts","file":"auth.setup.ts","specs":[{"title":"login","file":"auth.setup.ts","tests":[{"projectName":"workspace-setup","status":"expected","results":[{"status":"passed","duration":500}]}]}]},{"title":"b.spec.ts","file":"b.spec.ts","specs":[{"title":"b","file":"b.spec.ts","tests":[{"projectName":"ui","status":"expected","results":[{"status":"passed","duration":500}]}]}]}]}`
+	_ = os.WriteFile(shard1, []byte(s1), 0o644)
+	_ = os.WriteFile(shard2, []byte(s2), 0o644)
+
+	// Without DependencyProjects, setup runs on both shards -> 4 passed.
+	aggRaw, err := Aggregate(AggregateOptions{ReportPaths: []string{shard1, shard2}})
+	if err != nil || aggRaw.PassedTests != 4 {
+		t.Fatalf("expected 4 passed without explicit dependency-projects, got %+v err=%v", aggRaw, err)
+	}
+	// With DependencyProjects=["workspace-setup"], setup pass is deduplicated -> 3 passed.
+	aggDedup, err := Aggregate(AggregateOptions{
+		ReportPaths:        []string{shard1, shard2},
+		DependencyProjects: []string{"workspace-setup"},
+	})
+	if err != nil || aggDedup.PassedTests != 3 {
+		t.Fatalf("expected 3 passed with DependencyProjects, got %+v err=%v", aggDedup, err)
+	}
+}

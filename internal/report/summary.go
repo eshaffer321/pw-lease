@@ -23,13 +23,14 @@ const (
 
 // AggregateOptions controls report aggregation and PR Markdown rendering.
 type AggregateOptions struct {
-	ReportPaths       []string
-	TraceBaseDir      string
-	MaxPacketBytes    int
-	MaxFailurePackets int
-	Marker            string
-	Title             string
-	BrokerSummary     *broker.RunSummary
+	ReportPaths        []string
+	TraceBaseDir       string
+	DependencyProjects []string
+	MaxPacketBytes     int
+	MaxFailurePackets  int
+	Marker             string
+	Title              string
+	BrokerSummary      *broker.RunSummary
 }
 
 // ShardReportStats summarizes one Playwright JSON report file (typically one shard or batch).
@@ -104,6 +105,7 @@ func Aggregate(opts AggregateOptions) (*AggregatedReport, error) {
 
 		// Detect dependency projects so repeated setup runs across shards aren't double-counted.
 		manifest := pw.ExtractManifest(rep, "")
+		manifest.MarkDependencyProjects(opts.DependencyProjects)
 		depProjects := make(map[string]bool, len(manifest.DependencyProjects))
 		for _, dp := range manifest.DependencyProjects {
 			depProjects[dp] = true
