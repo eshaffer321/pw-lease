@@ -1,0 +1,206 @@
+package trace
+
+import (
+	"archive/zip"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func buildSyntheticTraceZip(t *testing.T, zipPath string, entries map[string]string) {
+	t.Helper()
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatalf("create zip: %v", err)
+	}
+	defer f.Close()
+
+	zw := zip.NewWriter(f)
+	for name, content := range entries {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+}
+
+func TestParseZipAndDeterministicUnder2KBPacket(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "trace.zip")
+
+	traceJSONL := strings.Join([]string{
+		`{"version":7,"type":"context-options","browserName":"chromium","title":"Signing flow > signs PDF document"}`,
+		`{"type":"before","callId":"hook@1","startTime":10,"title":"Before Hooks"}`,
+		`{"type":"after","callId":"hook@1","endTime":30}`,
+		`{"type":"before","callId":"call@1","startTime":100,"apiName":"page.goto","params":{"url":"http://localhost:3000/documents?token=secret123"},"stack":[{"file":"/repo/tests/documents/sign.spec.ts","line":15}]}`,
+		`{"type":"after","callId":"call@1","endTime":450}`,
+		`{"type":"before","callId":"call@2","startTime":500,"apiName":"locator.fill","params":{"selector":"internal:testid=email-input"}}`,
+		`{"type":"after","callId":"call@2","endTime":540}`,
+		`{"type":"before","callId":"call@3","startTime":600,"apiName":"locator.click","title":"Click Sign button","params":{"selector":"internal:role=button[name=\"Sign\"]"},"stack":[{"file":"/repo/tests/documents/sign.spec.ts","line":42}]}`,
+		`{"type":"after","callId":"call@3","endTime":5602,"error":{"name":"TimeoutError","message":"locator.click: Timeout 5000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'Sign' })"}}`,
+		`{"type":"console","messageType":"error","text":"Uncaught TypeError: Cannot read properties of undefined (reading 'envelopeId')"}`,
+		`{"type":"event","class":"BrowserContext","method":"pageError","params":{"error":{"error":{"name":"RangeError","message":"Maximum call stack size exceeded"}}}}`,
+	}, "\n") + "\n"
+
+	networkJSONL := strings.Join([]string{
+		`{"type":"resource-snapshot","snapshot":{"time":25,"request":{"method":"GET","url":"http://localhost:3000/api/health"},"response":{"status":200,"content":{"mimeType":"application/json"}}}}`,
+		`{"type":"resource-snapshot","snapshot":{"time":142,"request":{"method":"POST","url":"http://localhost:3000/api/trpc/document.sign?api_key=supersecret"},"response":{"status":500,"statusText":"Internal Server Error","content":{"mimeType":"application/json","_sha1":"err500.json"}}}}`,
+		`{"type":"resource-snapshot","snapshot":{"time":12,"request":{"method":"GET","url":"http://localhost:3000/api/session"},"response":{"status":401,"statusText":"Unauthorized","content":{"mimeType":"application/json","text":"{\"error\":\"session expired\"}"}}}}`,
+	}, "\n") + "\n"
+
+	buildSyntheticTraceZip(t, zipPath, map[string]string{
+		"trace.trace":           traceJSONL,
+		"trace.network":         networkJSONL,
+		"resources/err500.json": `{"error":{"message":"PrismaClientKnownRequestError: unique constraint failed"}}`,
+	})
+
+	pt, err := ParseZipFile(zipPath)
+	if err != nil {
+		t.Fatalf("ParseZipFile: %v", err)
+	}
+
+	if pt.TestLine != 42 || !strings.HasSuffix(pt.TestFile, "documents/sign.spec.ts") {
+		t.Fatalf("unexpected file:line %s:%d", pt.TestFile, pt.TestLine)
+	}
+	if len(pt.FailedNetwork) != 2 {
+		t.Fatalf("expected 2 failed network responses, got %d", len(pt.FailedNetwork))
+	}
+	if len(pt.ConsoleErrors) != 2 {
+		t.Fatalf("expected 2 console/page errors, got %d (%v)", len(pt.ConsoleErrors), pt.ConsoleErrors)
+	}
+
+	pkt := BuildPacket(pt, PacketOptions{
+		Project: "ui",
+		Retries: 2,
+	})
+
+	md := pkt.RenderMarkdown(DefaultMaxPacketBytes)
+	if len(md) > DefaultMaxPacketBytes {
+		t.Fatalf("markdown packet exceeded 2KB: %d bytes", len(md))
+	}
+	for _, want := range []string{
+		"Signing flow > signs PDF document",
+		"sign.spec.ts:42",
+		"retries: 2",
+		"Timeout 5000ms exceeded",
+		"Click Sign button",
+		"POST http://localhost:3000/api/trpc/document.sign?api_key=REDACTED",
+		"PrismaClientKnownRequestError",
+		"envelopeId",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("markdown missing %q:\n%s", want, md)
+		}
+	}
+	if strings.Contains(md, "supersecret") || strings.Contains(md, "secret123") {
+		t.Fatalf("markdown leaked redacted secret query param:\n%s", md)
+	}
+
+	jsonBytes, err := pkt.RenderJSON(DefaultMaxPacketBytes)
+	if err != nil {
+		t.Fatalf("RenderJSON: %v", err)
+	}
+	if len(jsonBytes) > DefaultMaxPacketBytes {
+		t.Fatalf("JSON packet exceeded 2KB: %d bytes", len(jsonBytes))
+	}
+	var roundtrip FailurePacket
+	if err := json.Unmarshal(jsonBytes, &roundtrip); err != nil {
+		t.Fatalf("JSON packet is not valid JSON: %v", err)
+	}
+
+	// Verify strict determinism across repeated runs.
+	md2 := pkt.RenderMarkdown(DefaultMaxPacketBytes)
+	if md != md2 {
+		t.Fatalf("RenderMarkdown is non-deterministic")
+	}
+}
+
+func TestStreamingLargeOver10MBTraceNeverCrashesAndStaysUnder2KB(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "huge-trace.zip")
+
+	// Build a >12 MB uncompressed trace.trace containing multi-MB frame-snapshot lines
+	// (which would crash bufio.Scanner's 64KB limit and Playwright's browser Service Worker)
+	// plus huge verbose errors, 12 failed network calls, and 10 console errors.
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatalf("create zip: %v", err)
+	}
+	zw := zip.NewWriter(f)
+
+	tw, err := zw.Create("trace.trace")
+	if err != nil {
+		t.Fatalf("create trace.trace: %v", err)
+	}
+	_, _ = tw.Write([]byte(`{"version":7,"type":"context-options","browserName":"chromium","title":"Massive E2E Checkout Flow"}` + "\n"))
+
+	// Write 6 huge 2.1 MB frame-snapshot lines (>12.6 MB uncompressed!).
+	hugeDOM := strings.Repeat("<div>heavy-dom-node</div>", 90000) // ~2.25 MB
+	for i := 0; i < 6; i++ {
+		_, _ = fmt.Fprintf(tw, `{"type":"frame-snapshot","snapshot":{"html":"%s"}}`+"\n", hugeDOM)
+	}
+	// Write 8 actions, last one failing with a huge 1500-byte error.
+	for i := 1; i <= 8; i++ {
+		_, _ = fmt.Fprintf(tw, `{"type":"before","callId":"c@%d","startTime":%d,"apiName":"locator.click","title":"Action %d with very long selector description %s","stack":[{"file":"/repo/tests/checkout.spec.ts","line":%d}]}`+"\n",
+			i, i*100, i, strings.Repeat("x", 90), 100+i)
+		if i == 8 {
+			_, _ = fmt.Fprintf(tw, `{"type":"after","callId":"c@%d","endTime":%d,"error":{"name":"AssertionError","message":"Expected element to be visible %s"}}`+"\n",
+				i, i*100+5000, strings.Repeat("details ", 200))
+		} else {
+			_, _ = fmt.Fprintf(tw, `{"type":"after","callId":"c@%d","endTime":%d}`+"\n", i, i*100+50)
+		}
+	}
+	for i := 0; i < 8; i++ {
+		_, _ = fmt.Fprintf(tw, `{"type":"console","messageType":"error","text":"Console failure #%d %s"}`+"\n", i, strings.Repeat("stacktrace ", 20))
+	}
+
+	nw, err := zw.Create("trace.network")
+	if err != nil {
+		t.Fatalf("create trace.network: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		_, _ = fmt.Fprintf(nw, `{"type":"resource-snapshot","snapshot":{"time":320,"request":{"method":"POST","url":"http://localhost:3000/api/v1/orders/%d/%s"},"response":{"status":502,"content":{"mimeType":"application/json","text":"%s"}}}}`+"\n",
+			i, strings.Repeat("segment-", 15), strings.Repeat("bad gateway ", 20))
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip: %v", err)
+	}
+	_ = f.Close()
+
+	pt, err := ParseZipFile(zipPath)
+	if err != nil {
+		t.Fatalf("ParseZipFile failed on >12MB trace: %v", err)
+	}
+	if pt.SkippedBigLines != 6 {
+		t.Fatalf("expected 6 oversized DOM snapshot lines skipped, got %d", pt.SkippedBigLines)
+	}
+	if len(pt.Actions) != 8 {
+		t.Fatalf("expected 8 actions parsed after oversized lines, got %d", len(pt.Actions))
+	}
+
+	pkt := BuildPacket(pt, PacketOptions{Retries: 3, Flaky: false})
+	md := pkt.RenderMarkdown(DefaultMaxPacketBytes)
+	if len(md) > DefaultMaxPacketBytes {
+		t.Fatalf("huge trace markdown exceeded 2048 bytes: %d", len(md))
+	}
+	jb, err := pkt.RenderJSON(DefaultMaxPacketBytes)
+	if err != nil {
+		t.Fatalf("RenderJSON: %v", err)
+	}
+	if len(jb) > DefaultMaxPacketBytes {
+		t.Fatalf("huge trace JSON exceeded 2048 bytes: %d", len(jb))
+	}
+	var check map[string]any
+	if err := json.Unmarshal(jb, &check); err != nil {
+		t.Fatalf("trimmed JSON invalid: %v", err)
+	}
+}
