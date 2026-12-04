@@ -862,6 +862,8 @@ func cmdReport(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.Var(&depProjects, "dependency-projects", "Explicit dependency project names to deduplicate across shards (repeatable/comma-separated)")
 	outPath := fs.String("out", "", "Write PR Markdown summary to file (prints to stdout if empty)")
 	jsonOut := fs.String("json-out", "", "Optional path to write structured aggregated JSON summary")
+	updateTimings := fs.String("update-timings", "", "Optional path to EWMA timings JSON file to load, update from aggregated reports, and atomically save")
+	alpha := fs.Float64("alpha", timing.DefaultAlpha, "EWMA smoothing factor when using --update-timings (0 < alpha <= 1)")
 	brokerURL := fs.String("broker", "", "Optional broker URL to fetch run summary telemetry")
 	authToken := fs.String("auth-token", defaultAuthToken(), "Optional bearer token for broker auth (defaults to PW_LEASE_TOKEN)")
 	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow sending --auth-token over non-loopback http://")
@@ -926,6 +928,20 @@ func cmdReport(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err != nil {
 		fmt.Fprintf(stderr, "report error: %v\n", err)
 		return 1
+	}
+
+	if *updateTimings != "" {
+		tStore, loadErr := timing.LoadFile(*updateTimings, *alpha)
+		if loadErr != nil {
+			fmt.Fprintf(stderr, "report error: load timings %s: %v\n", *updateTimings, loadErr)
+			return 1
+		}
+		tStore.RecordBatch(agg.TimingObservations)
+		if saveErr := tStore.SaveFile(*updateTimings); saveErr != nil {
+			fmt.Fprintf(stderr, "report error: save timings %s: %v\n", *updateTimings, saveErr)
+			return 1
+		}
+		fmt.Fprintf(stderr, "updated EWMA timings (%d observations) in %s\n", len(agg.TimingObservations), *updateTimings)
 	}
 
 	md := report.RenderPRMarkdown(agg, opts)

@@ -67,9 +67,10 @@ type AggregatedReport struct {
 	ShardStats     []ShardReportStats   `json:"shard_stats,omitempty"`
 	ShardSkew      *timing.SplitMetrics `json:"shard_skew,omitempty"`
 	BrokerSummary  *broker.RunSummary   `json:"broker_summary,omitempty"`
-	Failures       []FailureEntry       `json:"failures,omitempty"`
-	Flaky          []pw.FlakyTest       `json:"flaky,omitempty"`
-	TopLevelErrors []string             `json:"top_level_errors,omitempty"`
+	Failures           []FailureEntry       `json:"failures,omitempty"`
+	Flaky              []pw.FlakyTest       `json:"flaky,omitempty"`
+	TopLevelErrors     []string             `json:"top_level_errors,omitempty"`
+	TimingObservations []timing.Observation `json:"-"`
 }
 
 // Aggregate reads one or more Playwright JSON reports, parses trace.zip attachments for failures,
@@ -145,6 +146,12 @@ func Aggregate(opts AggregateOptions) (*AggregatedReport, error) {
 			}
 
 			uniqueSpecs[specKey] = true
+			agg.TimingObservations = append(agg.TimingObservations, timing.Observation{
+				File:       o.File,
+				Project:    o.Project,
+				DurationMs: o.DurationMs,
+				Status:     o.Status,
+			})
 			shard.Passed += o.PassedCount
 			shard.Failed += o.FailedCount
 			shard.Flaky += o.FlakyCount

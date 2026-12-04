@@ -419,3 +419,99 @@ func TestCLISplitFrozenRunIDFromGitHubEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIReportUpdateTimings(t *testing.T) {
+	dir := t.TempDir()
+	reportsDir := filepath.Join(dir, "reports")
+	if err := os.MkdirAll(reportsDir, 0o755); err != nil {
+		t.Fatalf("mkdir reports: %v", err)
+	}
+
+	rep1 := filepath.Join(reportsDir, "shard-1.json")
+	rep2 := filepath.Join(reportsDir, "shard-2.json")
+	if err := os.WriteFile(rep1, []byte(`{
+  "config": {"rootDir": "/repo/tests"},
+  "stats": {"duration": 40000},
+  "suites": [
+    {"title": "slow.spec.ts", "file": "slow.spec.ts", "specs": [{"title": "slow flow", "file": "slow.spec.ts", "tests": [{"projectName": "ui", "status": "expected", "results": [{"status": "passed", "duration": 40000, "retry": 0}]}]}]}
+  ]
+}`), 0o644); err != nil {
+		t.Fatalf("write rep1: %v", err)
+	}
+	if err := os.WriteFile(rep2, []byte(`{
+  "config": {"rootDir": "/repo/tests"},
+  "stats": {"duration": 25000},
+  "suites": [
+    {"title": "fast.spec.ts", "file": "fast.spec.ts", "specs": [{"title": "fast flow", "file": "fast.spec.ts", "tests": [{"projectName": "ui", "status": "expected", "results": [{"status": "passed", "duration": 5000, "retry": 0}]}]}]},
+    {"title": "med.spec.ts", "file": "med.spec.ts", "specs": [{"title": "med flow", "file": "med.spec.ts", "tests": [{"projectName": "ui", "status": "flaky", "results": [{"status": "failed", "duration": 10000, "retry": 0}, {"status": "passed", "duration": 10000, "retry": 1}]}]}]}
+  ]
+}`), 0o644); err != nil {
+		t.Fatalf("write rep2: %v", err)
+	}
+
+	// 1. Seed pre-existing timings file with slow.spec.ts (20s) + an unrelated spec to verify merge & EWMA update.
+	timingsPath := filepath.Join(dir, "cache", "timings.json")
+	seed := timing.NewStore(0.3)
+	seed.Record(timing.Observation{File: "slow.spec.ts", Project: "ui", DurationMs: 20_000, Status: "passed"})
+	seed.Record(timing.Observation{File: "legacy.spec.ts", Project: "ui", DurationMs: 12_000, Status: "passed"})
+	if err := seed.SaveFile(timingsPath); err != nil {
+		t.Fatalf("seed SaveFile: %v", err)
+	}
+
+	var out, errOut bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"report",
+		"--reports", filepath.Join(reportsDir, "shard-*.json"),
+		"--update-timings", timingsPath,
+		"--alpha", "0.3",
+	}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("report --update-timings failed (%d): %s", code, errOut.String())
+	}
+
+	reloaded, err := timing.LoadFile(timingsPath, 0.3)
+	if err != nil {
+		t.Fatalf("LoadFile updated timings: %v", err)
+	}
+	snap := reloaded.Snapshot()
+
+	// slow.spec.ts: 0.3*40000 + 0.7*20000 = 26000ms, 2 samples.
+	slowKey := timing.TimingKey("ui", "slow.spec.ts")
+	slow, ok := snap.Specs[slowKey]
+	if !ok || slow.Samples != 2 || int64(slow.EWMAMs) != 26_000 {
+		t.Fatalf("expected slow.spec.ts EWMA=26000 samples=2, got %+v (ok=%v)", slow, ok)
+	}
+	// fast.spec.ts & med.spec.ts added from shard-2.json.
+	fast, ok := snap.Specs[timing.TimingKey("ui", "fast.spec.ts")]
+	if !ok || fast.Samples != 1 || int64(fast.EWMAMs) != 5_000 {
+		t.Fatalf("expected fast.spec.ts EWMA=5000 samples=1, got %+v (ok=%v)", fast, ok)
+	}
+	med, ok := snap.Specs[timing.TimingKey("ui", "med.spec.ts")]
+	if !ok || med.Samples != 1 || med.FlakyRuns != 1 || int64(med.EWMAMs) != 20_000 {
+		t.Fatalf("expected med.spec.ts EWMA=20000 flaky=1, got %+v (ok=%v)", med, ok)
+	}
+	// legacy.spec.ts preserved.
+	if _, ok := snap.Specs[timing.TimingKey("ui", "legacy.spec.ts")]; !ok {
+		t.Fatalf("expected pre-existing legacy.spec.ts to be preserved")
+	}
+
+	// 2. Also verify creating a brand-new timings file when the path does not yet exist.
+	freshPath := filepath.Join(dir, "new-dir", "timings.json")
+	out.Reset()
+	errOut.Reset()
+	code = runCLI(context.Background(), []string{
+		"report",
+		"--reports", filepath.Join(reportsDir, "shard-*.json"),
+		"--update-timings", freshPath,
+	}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("report --update-timings (new file) failed (%d): %s", code, errOut.String())
+	}
+	fresh, err := timing.LoadFile(freshPath, 0.3)
+	if err != nil {
+		t.Fatalf("LoadFile fresh timings: %v", err)
+	}
+	if len(fresh.Snapshot().Specs) != 3 {
+		t.Fatalf("expected 3 specs in fresh timings file, got %d", len(fresh.Snapshot().Specs))
+	}
+}
