@@ -13,7 +13,7 @@ import (
 	"sort"
 	"strings"
 
-	"pw-lease/internal/pw"
+	"github.com/eshaffer321/pw-lease/internal/pw"
 )
 
 const (
@@ -731,7 +731,8 @@ func isTextualMime(mime string) bool {
 		strings.Contains(m, "html")
 }
 
-// SanitizeURL strips sensitive query parameter values (tokens, keys, secrets) while preserving path + route.
+// SanitizeURL redacts Basic Auth credentials, sensitive query parameters, and sensitive URL fragments
+// while preserving path + route.
 func SanitizeURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -741,27 +742,67 @@ func SanitizeURL(raw string) string {
 	if err != nil {
 		return raw
 	}
+	if u.User != nil {
+		u.User = url.User("REDACTED")
+	}
 	if u.RawQuery != "" {
-		q := u.Query()
-		changed := false
-		for k := range q {
-			lk := strings.ToLower(k)
-			if strings.Contains(lk, "token") ||
-				strings.Contains(lk, "secret") ||
-				strings.Contains(lk, "key") ||
-				strings.Contains(lk, "auth") ||
-				strings.Contains(lk, "pass") ||
-				strings.Contains(lk, "sig") ||
-				strings.Contains(lk, "code") {
-				q.Set(k, "REDACTED")
-				changed = true
-			}
-		}
-		if changed {
-			u.RawQuery = q.Encode()
+		if sanitized, changed := sanitizeQueryString(u.RawQuery); changed {
+			u.RawQuery = sanitized
 		}
 	}
+	if u.Fragment != "" {
+		u.Fragment = sanitizeFragment(u.Fragment)
+	}
 	return u.String()
+}
+
+func isSensitiveKey(k string) bool {
+	lk := strings.ToLower(k)
+	for _, needle := range []string{"token", "secret", "key", "auth", "pass", "sig", "code", "session", "jwt"} {
+		if strings.Contains(lk, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeQueryString(rawQuery string) (string, bool) {
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return rawQuery, false
+	}
+	changed := false
+	for k := range q {
+		if isSensitiveKey(k) {
+			q.Set(k, "REDACTED")
+			changed = true
+		}
+	}
+	if !changed {
+		return rawQuery, false
+	}
+	return q.Encode(), true
+}
+
+func sanitizeFragment(frag string) string {
+	// Handle SPA hash routes with query params (e.g. "#/callback?token=abc&tab=1").
+	if idx := strings.IndexByte(frag, '?'); idx >= 0 {
+		if sanitized, changed := sanitizeQueryString(frag[idx+1:]); changed {
+			return frag[:idx+1] + sanitized
+		}
+		return frag
+	}
+	// Handle OAuth / key=value fragments (e.g. "#access_token=abc&state=xyz").
+	if strings.Contains(frag, "=") {
+		if sanitized, changed := sanitizeQueryString(frag); changed {
+			return sanitized
+		}
+		return frag
+	}
+	if isSensitiveKey(frag) {
+		return "REDACTED"
+	}
+	return frag
 }
 
 func collapseWhitespace(s string) string {

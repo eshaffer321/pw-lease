@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"pw-lease/internal/pw"
-	"pw-lease/internal/timing"
+	"github.com/eshaffer321/pw-lease/internal/pw"
+	"github.com/eshaffer321/pw-lease/internal/timing"
 )
 
 var (

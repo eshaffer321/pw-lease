@@ -1,12 +1,12 @@
 # `pw-lease`
 
-`pw-lease` is a single zero-dependency Go binary for **(1) 1-shot EWMA duration-balanced Playwright sharding** and **(2) streaming `trace.zip` files into `<2 KB` GitHub PR Failure Packets**. Drop it into CI with **zero edits to `playwright.config.ts`**—no Node packages, no custom reporters, and no external server required.
+`pw-lease` is a single zero-dependency Go binary for **(1) 1-shot EWMA duration-balanced Playwright sharding** and **(2) streaming `trace.zip` files into `<2 KB` GitHub PR Failure Packets**. Works alongside your existing `playwright.config.ts` (no Node packages or external server required).
 
 ---
 
 ## Instant `<2 KB` PR Failure Packets
 
-JSON-only PR reporters can only print the failed assertion message. `pw-lease` streams each failed test's `trace.zip` (Playwright trace v7–v10, including Playwright 1.64 `_file` resource bodies) in milliseconds to extract **last actions, failing 4xx/5xx API responses with body snippets, URL query redaction, and browser console errors**—then upserts one PR comment in-place (tested live on [a fork of `dubinc/dub` (PR #1)](https://github.com/eshaffer321/dub.link/pull/1#issuecomment-7390916438), updating the same comment from `FAILED` to `PASSED WITH FLAKES`).
+JSON-only PR reporters can only print the failed assertion message. `pw-lease` streams each failed test's `trace.zip` (Playwright trace v7–v10, including Playwright 1.64 `_file` resource bodies) in milliseconds to extract **last actions, failing 4xx/5xx API responses with body snippets, URL credential/query/fragment redaction, and browser console errors**—then upserts one PR comment in-place (tested live on [a fork of `dubinc/dub` (PR #1)](https://github.com/eshaffer321/dub.link/pull/1#issuecomment-7390916438), updating the same comment from `FAILED` to `PASSED WITH FLAKES`).
 
 Real output captured from a Playwright 1.64.1 failure on `documenso` (`1.15 MB` `trace.zip` → `1.1 KB` Markdown):
 
@@ -14,7 +14,7 @@ Real output captured from a Playwright 1.64.1 failure on `documenso` (`1.15 MB` 
 > `settings/preferred-team-cookie.spec.ts:2` · project: `ui` · retries: 0
 >
 > **Error:**
-> ```text
+> ```
 > Error: expect(locator).toBeVisible() failed
 > Locator: getByTestId('org-documents-list')
 > Expected: visible
@@ -29,7 +29,7 @@ Real output captured from a Playwright 1.64.1 failure on `documenso` (`1.15 MB` 
 > 2. `Get cookies` (1ms)
 > 3. `Expect "toBe"`
 > 4. `Evaluate` (35ms)
-> 5. `Expect "toBeVisible" (testid=org-documents-list)` (3011ms) `[FAILED]`
+> 5. `Expect "toBeVisible" (testid=org-documents-list)` (3011ms) [FAILED]
 >
 > **Failed Network:**
 > - `GET http://localhost:3000/api/v1/documents?page=1&token=REDACTED` -> `400` (4ms) — `{"message":"Request validation failed","pathParameterErrors":null,"headerErrors":{"issues":[{...`
@@ -45,8 +45,8 @@ Real output captured from a Playwright 1.64.1 failure on `documenso` (`1.15 MB` 
 Try it on any local Playwright `trace.zip` right now:
 
 ```bash
-# Download static linux/amd64 binary (or `go install` / build from source on macOS)
-go build -o bin/pw-lease ./cmd/pw-lease
+# Install with Go 1.23+ (or download a prebuilt macOS/Linux binary from Releases)
+go install github.com/eshaffer321/pw-lease/cmd/pw-lease@latest
 
 # Stream any trace.zip into a <2 KB Failure Packet (markdown or json)
 pw-lease parse-trace path/to/trace.zip --format markdown
@@ -89,16 +89,20 @@ jobs:
       matrix: { shard: [1, 2, 3, 4] }
     steps:
       - uses: actions/checkout@v4
+      # ... your existing Node & Playwright install steps ...
       - uses: actions/cache/restore@v4
-        with: { path: .pw-lease/timings.json, key: pw-lease-${{ github.ref_name }}-${{ github.run_id }}, restore-keys: "pw-lease-" }
+        with: { path: .pw-lease/timings.json, key: pw-lease-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}, restore-keys: "pw-lease-" }
       - run: |
-          (cd /tmp && curl -fsSLO https://github.com/eshaffer321/pw-lease/releases/download/v0.1.4/pw-lease-linux-amd64 \
-            && curl -fsSLO https://github.com/eshaffer321/pw-lease/releases/download/v0.1.4/SHA256SUMS.txt \
-            && sha256sum -c SHA256SUMS.txt && install -m 0755 pw-lease-linux-amd64 /usr/local/bin/pw-lease)
+          (cd /tmp && curl -fsSLO https://github.com/eshaffer321/pw-lease/releases/download/v0.1.5/pw-lease-linux-amd64 \
+            && curl -fsSLO https://github.com/eshaffer321/pw-lease/releases/download/v0.1.5/SHA256SUMS.txt \
+            && sha256sum --ignore-missing -c SHA256SUMS.txt && sudo install -m 0755 pw-lease-linux-amd64 /usr/local/bin/pw-lease)
       - run: pw-lease split --shard=${{ matrix.shard }}/4 --timings=.pw-lease/timings.json --report-out=reports/shard-${{ matrix.shard }}.json --exec
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: pw-shard-${{ matrix.shard }}, path: "reports/\ntest-results/" }
+        with: { name: pw-reports-${{ matrix.shard }}, path: reports/shard-${{ matrix.shard }}.json }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: pw-traces-${{ matrix.shard }}, path: test-results/, if-no-files-found: ignore }
 
   report:
     runs-on: ubuntu-24.04
@@ -107,26 +111,28 @@ jobs:
     permissions: { pull-requests: write }
     steps:
       - uses: actions/download-artifact@v4
-        with: { pattern: pw-shard-*, merge-multiple: true }
+        with: { pattern: pw-reports-*, path: reports, merge-multiple: true }
+      - uses: actions/download-artifact@v4
+        with: { pattern: pw-traces-*, path: test-results, merge-multiple: true }
       - uses: actions/cache/restore@v4
-        with: { path: .pw-lease/timings.json, key: pw-lease-${{ github.ref_name }}-${{ github.run_id }}, restore-keys: "pw-lease-" }
+        with: { path: .pw-lease/timings.json, key: pw-lease-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}, restore-keys: "pw-lease-" }
       - run: |
-          (cd /tmp && curl -fsSLO https://github.com/eshaffer321/pw-lease/releases/download/v0.1.4/pw-lease-linux-amd64 \
-            && curl -fsSLO https://github.com/eshaffer321/pw-lease/releases/download/v0.1.4/SHA256SUMS.txt \
-            && sha256sum -c SHA256SUMS.txt && install -m 0755 pw-lease-linux-amd64 /usr/local/bin/pw-lease)
+          (cd /tmp && curl -fsSLO https://github.com/eshaffer321/pw-lease/releases/download/v0.1.5/pw-lease-linux-amd64 \
+            && curl -fsSLO https://github.com/eshaffer321/pw-lease/releases/download/v0.1.5/SHA256SUMS.txt \
+            && sha256sum --ignore-missing -c SHA256SUMS.txt && sudo install -m 0755 pw-lease-linux-amd64 /usr/local/bin/pw-lease)
       - env: { GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
         run: pw-lease report --reports="reports/shard-*.json" --trace-base-dir=. --update-timings=.pw-lease/timings.json --post-pr=${{ github.event_name == 'pull_request' }}
       - uses: actions/cache/save@v4
         if: always()
-        with: { path: .pw-lease/timings.json, key: pw-lease-${{ github.ref_name }}-${{ github.run_id }} }
+        with: { path: .pw-lease/timings.json, key: pw-lease-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }} }
 ```
 
 **Notes & caveats:**
-- **Reporter & tracing:** `pw-lease split --exec` passes `--reporter=list,json` to Playwright, which overrides `playwright.config.ts` reporters unless you include your own via `--reporter=list,json,html`. To extract network/console/action packets, Playwright tracing must be enabled in your config (e.g. `trace: 'retain-on-failure'` or `'on-first-retry'`).
+- **Reporter & tracing:** `pw-lease split --exec` passes `--reporter=list,json` to Playwright, which overrides `playwright.config.ts` reporters unless you include your own via `--reporter=list,json,html`. Playwright tracing must be enabled for network/console/action packets—either in your config (`trace: 'retain-on-failure'` / `'on-first-retry'`) or via passthrough args (`-- --trace=retain-on-failure`).
 - **Overlapping runs with `actions/cache`:** Because `actions/cache/restore` matches the newest cache entry via `restore-keys`, a shard that starts late while another workflow run finishes can see a newer `timings.json` and drift its LPT partition. For high-concurrency repos, snapshot `timings.json` once in a `prepare` job (upload as a tiny artifact for all shards) or use the built-in `pw-lease broker` (`GET /v1/timings?run_id=...` freezes one snapshot per run).
 
 ---
 
 ## Feedback
 
-`pw-lease` is MIT-licensed and early (`v0.1.4`). If you hit a Playwright config/trace edge case, want to share benchmark numbers on your own suite, or have ideas for what to build next, please open a thread in [GitHub Discussions](https://github.com/eshaffer321/pw-lease/discussions) or file an issue in [GitHub Issues](https://github.com/eshaffer321/pw-lease/issues).
+`pw-lease` is MIT-licensed and early (`v0.1.5`). If you hit a Playwright config/trace edge case, want to share benchmark numbers on your own suite, or have ideas for what to build next, please open a thread in [GitHub Discussions](https://github.com/eshaffer321/pw-lease/discussions) or file an issue in [GitHub Issues](https://github.com/eshaffer321/pw-lease/issues).

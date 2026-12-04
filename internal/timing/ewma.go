@@ -168,8 +168,8 @@ func (s *Store) recordLocked(obs Observation, now time.Time) SpecTiming {
 	if file == "" {
 		return SpecTiming{}
 	}
-	// Skip recording 0ms purely skipped specs so they don't drag EWMA down to zero.
-	if obs.Status == "skipped" && obs.DurationMs <= 0 {
+	// Skip recording skipped specs (even if beforeEach took >0ms) so they don't skew EWMA down.
+	if obs.Status == "skipped" {
 		return s.specs[TimingKey(proj, file)]
 	}
 	dur := obs.DurationMs

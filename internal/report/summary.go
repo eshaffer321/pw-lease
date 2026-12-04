@@ -7,11 +7,12 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
-	"pw-lease/internal/broker"
-	"pw-lease/internal/pw"
-	"pw-lease/internal/timing"
-	"pw-lease/internal/trace"
+	"github.com/eshaffer321/pw-lease/internal/broker"
+	"github.com/eshaffer321/pw-lease/internal/pw"
+	"github.com/eshaffer321/pw-lease/internal/timing"
+	"github.com/eshaffer321/pw-lease/internal/trace"
 )
 
 const (
@@ -327,7 +328,7 @@ func RenderPRMarkdown(agg *AggregatedReport, opts AggregateOptions) string {
 		b.WriteString("### Top-Level Runner Errors\n\n")
 		for _, e := range agg.TopLevelErrors {
 			if len(e) > 500 {
-				e = e[:500] + "..."
+				e = truncateUTF8Bytes(e, 500) + "..."
 			}
 			fmt.Fprintf(&b, "```\n%s\n```\n", e)
 		}
@@ -403,9 +404,23 @@ func RenderPRMarkdown(agg *AggregatedReport, opts AggregateOptions) string {
 
 	out := strings.TrimRight(b.String(), "\n") + "\n"
 	if len(out) > maxGitHubCommentBytes {
-		out = out[:maxGitHubCommentBytes-40] + "\n\n_(truncated for GitHub comment limit)_\n"
+		out = truncateUTF8Bytes(out, maxGitHubCommentBytes-40) + "\n\n_(truncated for GitHub comment limit)_\n"
 	}
 	return out
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		if maxBytes <= 0 {
+			return ""
+		}
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func resolveTracePath(tracePath, reportDir, traceBaseDir string) string {

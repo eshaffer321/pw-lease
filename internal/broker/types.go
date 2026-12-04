@@ -3,7 +3,7 @@ package broker
 import (
 	"time"
 
-	"pw-lease/internal/timing"
+	"github.com/eshaffer321/pw-lease/internal/timing"
 )
 
 const (
@@ -13,7 +13,6 @@ const (
 	DefaultFailFastThreshold = 3
 	DefaultFailFastMinShards = 2
 	DefaultRetryAfterMs      = 1500
-	TailShrinkRatio          = 0.30
 	MinBatchBudgetMs         = 20_000
 	MaxBatchBudgetMs         = 90_000
 	MaxTimingSnapshots       = 100

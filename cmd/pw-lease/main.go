@@ -17,11 +17,11 @@ import (
 	"syscall"
 	"time"
 
-	"pw-lease/internal/broker"
-	"pw-lease/internal/pw"
-	"pw-lease/internal/report"
-	"pw-lease/internal/timing"
-	"pw-lease/internal/trace"
+	"github.com/eshaffer321/pw-lease/internal/broker"
+	"github.com/eshaffer321/pw-lease/internal/pw"
+	"github.com/eshaffer321/pw-lease/internal/report"
+	"github.com/eshaffer321/pw-lease/internal/timing"
+	"github.com/eshaffer321/pw-lease/internal/trace"
 )
 
 func main() {

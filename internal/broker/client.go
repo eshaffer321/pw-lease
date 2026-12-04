@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"pw-lease/internal/timing"
+	"github.com/eshaffer321/pw-lease/internal/timing"
 )
 
 // DefaultTransport allows tests to plug in an in-memory RoundTripper without binding loopback ports.

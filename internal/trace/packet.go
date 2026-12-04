@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"pw-lease/internal/pw"
+	"github.com/eshaffer321/pw-lease/internal/pw"
 )
 
 const (
@@ -412,6 +412,7 @@ func selectLastActions(actions []ParsedAction, limit int) []ActionSummary {
 
 	// Prefer non-hook actions, but always retain hooks/teardown steps that actually errored.
 	filtered := make([]ParsedAction, 0, len(actions))
+	seenV10CallID := make(map[string]int)
 	for _, a := range actions {
 		if a.IsHook && a.Error == "" {
 			continue
@@ -422,6 +423,18 @@ func selectLastActions(actions []ParsedAction, limit int) []ActionSummary {
 		if a.APIName == "" && a.Title == "" {
 			continue
 		}
+		// Playwright 1.64+ (trace v10) emits a shared worker-prefixed callId (e.g. "wbez@58",
+		// not generic sequential "call@N") across test.trace and N-trace.trace. Merge these
+		// regardless of adjacency or >100ms IPC jitter.
+		isV10CallID := a.CallID != "" && !strings.HasPrefix(a.CallID, "call@")
+		if isV10CallID {
+			if prevIdx, ok := seenV10CallID[a.CallID]; ok &&
+				filtered[prevIdx].Ordinal != "" && a.Ordinal != "" &&
+				filtered[prevIdx].Ordinal != a.Ordinal {
+				filtered[prevIdx] = mergePairedAction(filtered[prevIdx], a)
+				continue
+			}
+		}
 		// Collapse paired wrapper/browser entries emitted by different trace streams
 		// (e.g. test.trace `Navigate to "/x"` wrapping 0-trace.trace `Frame.goto (/x)`,
 		// or `Expect "toBeVisible"` wrapping `Expect "toBeVisible" (testid=...)`) at overlapping timestamps.
@@ -429,6 +442,9 @@ func selectLastActions(actions []ParsedAction, limit int) []ActionSummary {
 			merged := mergePairedAction(filtered[n-1], a)
 			filtered[n-1] = merged
 			continue
+		}
+		if isV10CallID {
+			seenV10CallID[a.CallID] = len(filtered)
 		}
 		filtered = append(filtered, a)
 	}

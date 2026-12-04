@@ -23,8 +23,9 @@ func TestEWMAStoreUpdateAndPersistence(t *testing.T) {
 		t.Fatalf("unexpected second record: %+v", st2)
 	}
 
-	// Skipped 0ms spec should not zero out duration.
+	// Skipped spec (0ms or >0ms from beforeEach) should not skew duration.
 	s.Record(Observation{File: "documents/sign.spec.ts", Project: "ui", DurationMs: 0, Status: "skipped"})
+	s.Record(Observation{File: "documents/sign.spec.ts", Project: "ui", DurationMs: 50, Status: "skipped"})
 	est, ok := s.EstimateMs("ui", "documents/sign.spec.ts")
 	if !ok || est != 13000 {
 		t.Fatalf("expected 13000, got %d (ok=%v)", est, ok)

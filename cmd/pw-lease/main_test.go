@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 
-	"pw-lease/internal/broker"
-	"pw-lease/internal/timing"
+	"github.com/eshaffer321/pw-lease/internal/broker"
+	"github.com/eshaffer321/pw-lease/internal/timing"
 )
 
 type cliHandlerTransport struct {

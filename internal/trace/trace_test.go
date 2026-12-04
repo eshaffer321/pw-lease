@@ -358,4 +358,59 @@ func TestPlaywright164TraceV10FileResourceGroupAndPairedActions(t *testing.T) {
 	if pkt.LastActions[2].Label != `Expect "toBeVisible" (testid=pw-lease-smoke)` || !pkt.LastActions[2].Failed {
 		t.Fatalf("expected cleaned testid label on failing action, got %+v", pkt.LastActions[2])
 	}
+
+	// Verify non-adjacent and >100ms-jittered v10 CallIDs still collapse cleanly.
+	jittered := &ParsedTrace{
+		Actions: []ParsedAction{
+			{Ordinal: "test", CallID: "wbez@10", Title: "Evaluate", StartTime: 100, EndTime: 350, DurationMs: 250},
+			{Ordinal: "test", CallID: "wbez@11", Title: "Click", Target: "button", StartTime: 120, EndTime: 180, DurationMs: 60},
+			{Ordinal: "1-trace", CallID: "wbez@10", APIName: "Frame.evaluateExpression", StartTime: 260, EndTime: 340, DurationMs: 80},
+		},
+	}
+	jPkt := BuildPacket(jittered, PacketOptions{})
+	if len(jPkt.LastActions) != 2 || jPkt.LastActions[0].Label != "Evaluate" || jPkt.LastActions[1].Label != "Click (button)" {
+		t.Fatalf("expected non-adjacent >100ms jittered v10 callId collapsed, got %+v", jPkt.LastActions)
+	}
+}
+
+func TestSanitizeURLBasicAuthFragmentsAndSessionKeys(t *testing.T) {
+	cases := []struct {
+		in           string
+		mustNotHave  []string
+		mustContain  []string
+	}{
+		{
+			in:          "https://alice:s3cr3t@staging.example.com/api/docs?session=sid123&jwt=eyJabc&page=2",
+			mustNotHave: []string{"alice", "s3cr3t", "sid123", "eyJabc"},
+			mustContain: []string{"REDACTED@staging.example.com", "page=2", "session=REDACTED", "jwt=REDACTED"},
+		},
+		{
+			in:          "https://app.example.com/callback#access_token=oauth_xyz&state=ok",
+			mustNotHave: []string{"oauth_xyz"},
+			mustContain: []string{"access_token=REDACTED", "state=ok"},
+		},
+		{
+			in:          "https://app.example.com/#/settings/callback?token=tok_999&tab=security",
+			mustNotHave: []string{"tok_999"},
+			mustContain: []string{"#/settings/callback?", "token=REDACTED", "tab=security"},
+		},
+		{
+			in:          "https://app.example.com/#/settings/general",
+			mustNotHave: []string{"REDACTED"},
+			mustContain: []string{"#/settings/general"},
+		},
+	}
+	for _, tc := range cases {
+		got := SanitizeURL(tc.in)
+		for _, bad := range tc.mustNotHave {
+			if strings.Contains(got, bad) {
+				t.Errorf("SanitizeURL(%q) = %q still leaked %q", tc.in, got, bad)
+			}
+		}
+		for _, want := range tc.mustContain {
+			if !strings.Contains(got, want) {
+				t.Errorf("SanitizeURL(%q) = %q missing %q", tc.in, got, want)
+			}
+		}
+	}
 }

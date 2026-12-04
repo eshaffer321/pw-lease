@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"pw-lease/internal/timing"
+	"github.com/eshaffer321/pw-lease/internal/timing"
 )
 
 type handlerTransport struct {
