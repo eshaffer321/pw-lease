@@ -241,6 +241,7 @@ func cmdSplit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	shardTotal := fs.Int("shard-total", 0, "Total number of shards (N)")
 	timingsPath := fs.String("timings", "", "Path to local EWMA timings JSON file (read + updated when --exec)")
 	brokerURL := fs.String("broker", "", "Optional broker URL to fetch/update EWMA timings")
+	runID := fs.String("run-id", defaultRunID(), "Run ID for frozen per-run timing snapshot on broker (defaults to GITHUB_RUN_ID-GITHUB_RUN_ATTEMPT)")
 	authToken := fs.String("auth-token", defaultAuthToken(), "Optional bearer token for broker auth (defaults to PW_LEASE_TOKEN)")
 	allowInsecure := fs.Bool("allow-insecure-http", false, "Allow sending --auth-token over non-loopback http://")
 	manifestPath := fs.String("manifest", "", "Pre-discovered manifest JSON file (auto-discovers if omitted)")
@@ -314,7 +315,7 @@ func cmdSplit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if *brokerURL != "" {
 		bClient = broker.NewClientWithToken(*brokerURL, *authToken)
 		bClient.AllowInsecureHTTP = *allowInsecure
-		snap, err := bClient.GetTimings(ctx)
+		snap, err := bClient.GetTimingsForRun(ctx, *runID)
 		if err != nil {
 			fmt.Fprintf(stderr, "split warning: failed to fetch timings from broker %s (continuing with local/default): %v\n", *brokerURL, err)
 		} else {

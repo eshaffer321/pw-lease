@@ -82,7 +82,17 @@ func NewHandlerWithAuth(store *Store, authToken string) http.Handler {
 	})
 
 	mux.HandleFunc("GET /v1/timings", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, store.TimingsSnapshot())
+		runID := strings.TrimSpace(r.URL.Query().Get("run_id"))
+		if runID == "" {
+			writeJSON(w, http.StatusOK, store.TimingsSnapshot())
+			return
+		}
+		snap, err := store.TimingsSnapshotForRun(runID)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
 	})
 
 	mux.HandleFunc("POST /v1/timings", func(w http.ResponseWriter, r *http.Request) {

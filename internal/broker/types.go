@@ -8,12 +8,15 @@ import (
 
 const (
 	DefaultLeaseTTL          = 5 * time.Minute
-	DefaultMaxBatchSize      = 4
+	DefaultMaxBatchSize      = 8
 	DefaultMaxAttempts       = 3
 	DefaultFailFastThreshold = 3
 	DefaultFailFastMinShards = 2
 	DefaultRetryAfterMs      = 1500
 	TailShrinkRatio          = 0.30
+	MinBatchBudgetMs         = 20_000
+	MaxBatchBudgetMs         = 90_000
+	MaxTimingSnapshots       = 100
 )
 
 // RunSpecInput defines one spec registered when creating a run.

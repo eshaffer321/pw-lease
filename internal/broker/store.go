@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"sort"
 	"strings"
@@ -76,10 +75,16 @@ type runState struct {
 	SigWorkers        map[string]map[string]bool `json:"sig_workers"`
 }
 
+type frozenTimingSnapshot struct {
+	CreatedAt time.Time       `json:"created_at"`
+	Snapshot  timing.Snapshot `json:"snapshot"`
+}
+
 type persistedState struct {
-	Version int                  `json:"version"`
-	Runs    map[string]*runState `json:"runs"`
-	Timings timing.Snapshot      `json:"timings"`
+	Version         int                             `json:"version"`
+	Runs            map[string]*runState            `json:"runs"`
+	Timings         timing.Snapshot                 `json:"timings"`
+	TimingSnapshots map[string]frozenTimingSnapshot `json:"timing_snapshots,omitempty"`
 }
 
 // StoreConfig configures broker persistence and defaults.
@@ -103,6 +108,7 @@ type Store struct {
 	now               func() time.Time
 	runs              map[string]*runState
 	timings           *timing.Store
+	timingSnapshots   map[string]frozenTimingSnapshot
 }
 
 // NewStore creates a broker Store, loading any existing persisted state and timings files.
@@ -138,6 +144,7 @@ func NewStore(cfg StoreConfig) (*Store, error) {
 		now:               clock,
 		runs:              make(map[string]*runState),
 		timings:           ts,
+		timingSnapshots:   make(map[string]frozenTimingSnapshot),
 	}
 
 	if cfg.StateFile != "" {
@@ -180,6 +187,11 @@ func (s *Store) loadStateFile(path string) error {
 	if len(ps.Timings.Specs) > 0 {
 		s.timings.MergeSnapshot(ps.Timings)
 	}
+	if ps.TimingSnapshots != nil {
+		for id, snap := range ps.TimingSnapshots {
+			s.timingSnapshots[id] = snap
+		}
+	}
 	return nil
 }
 
@@ -191,9 +203,10 @@ func (s *Store) persistLocked() error {
 	}
 	if s.stateFile != "" {
 		ps := persistedState{
-			Version: 1,
-			Runs:    s.runs,
-			Timings: s.timings.Snapshot(),
+			Version:         1,
+			Runs:            s.runs,
+			Timings:         s.timings.Snapshot(),
+			TimingSnapshots: s.timingSnapshots,
 		}
 		data, err := json.MarshalIndent(ps, "", "  ")
 		if err != nil {
@@ -421,22 +434,29 @@ func (s *Store) Lease(runID string, req LeaseRequest) (LeaseResponse, error) {
 	if req.MaxBatchSize > 0 && req.MaxBatchSize < maxBatch {
 		maxBatch = req.MaxBatchSize
 	}
-	batchSize := computeAdaptiveBatchSize(maxBatch, pending, rs.ShardTotal, ratio)
+	countCap := computeGuidedCountCap(maxBatch, pending, rs.ShardTotal)
+	budgetMs := computeGuidedBatchBudgetMs(pendingWork, rs.ShardTotal)
 
-	// Pick top batchSize pending specs (rs.Specs is already sorted longest-first).
+	// Duration-budgeted guided self-scheduling (rs.Specs is already sorted longest-first):
+	// Always lease at least 1 spec, then pack additional pending specs while within budgetMs and countCap.
 	leaseID := newLeaseID()
 	expiresAt := now.Add(rs.LeaseTTL)
-	assigned := make([]LeasedSpec, 0, batchSize)
+	assigned := make([]LeasedSpec, 0, countCap)
+	var batchEstMs int64
 
 	for _, sp := range rs.Specs {
 		if sp.State != statePending {
 			continue
+		}
+		if len(assigned) > 0 && (len(assigned) >= countCap || batchEstMs+sp.EstimatedMs > budgetMs) {
+			break
 		}
 		sp.State = stateLeased
 		sp.Attempts++
 		sp.LeaseID = leaseID
 		sp.LeaseWorker = workerID
 		sp.LeaseExpiresAt = expiresAt
+		batchEstMs += sp.EstimatedMs
 		assigned = append(assigned, LeasedSpec{
 			File:        sp.File,
 			ExecPath:    sp.ExecPath,
@@ -445,7 +465,7 @@ func (s *Store) Lease(runID string, req LeaseRequest) (LeaseResponse, error) {
 			EstimatedMs: sp.EstimatedMs,
 			Attempt:     sp.Attempts,
 		})
-		if len(assigned) >= batchSize {
+		if len(assigned) >= countCap {
 			break
 		}
 	}
@@ -650,6 +670,67 @@ func (s *Store) TimingsSnapshot() timing.Snapshot {
 	return s.timings.Snapshot()
 }
 
+// TimingsSnapshotForRun returns a frozen EWMA timings snapshot for runID.
+// The snapshot is captured on the first request for runID, persisted in broker state,
+// and returned identically to all subsequent shards of that run so static LPT partitions
+// never drift mid-run. When runID is empty, the current live snapshot is returned.
+func (s *Store) TimingsSnapshotForRun(runID string) (timing.Snapshot, error) {
+	id := strings.TrimSpace(runID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == "" {
+		return s.timings.Snapshot(), nil
+	}
+	if frozen, ok := s.timingSnapshots[id]; ok {
+		return cloneTimingSnapshot(frozen.Snapshot), nil
+	}
+	snap := s.timings.Snapshot()
+	s.timingSnapshots[id] = frozenTimingSnapshot{
+		CreatedAt: s.now().UTC(),
+		Snapshot:  snap,
+	}
+	s.pruneTimingSnapshotsLocked()
+	if err := s.persistLocked(); err != nil {
+		return timing.Snapshot{}, err
+	}
+	return cloneTimingSnapshot(snap), nil
+}
+
+func (s *Store) pruneTimingSnapshotsLocked() {
+	if len(s.timingSnapshots) <= MaxTimingSnapshots {
+		return
+	}
+	type entry struct {
+		id        string
+		createdAt time.Time
+	}
+	items := make([]entry, 0, len(s.timingSnapshots))
+	for id, v := range s.timingSnapshots {
+		items = append(items, entry{id: id, createdAt: v.CreatedAt})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].createdAt.Equal(items[j].createdAt) {
+			return items[i].createdAt.Before(items[j].createdAt)
+		}
+		return items[i].id < items[j].id
+	})
+	excess := len(items) - MaxTimingSnapshots
+	for i := 0; i < excess; i++ {
+		delete(s.timingSnapshots, items[i].id)
+	}
+}
+
+func cloneTimingSnapshot(in timing.Snapshot) timing.Snapshot {
+	cp := in
+	if in.Specs != nil {
+		cp.Specs = make(map[string]timing.SpecTiming, len(in.Specs))
+		for k, v := range in.Specs {
+			cp.Specs[k] = v
+		}
+	}
+	return cp
+}
+
 // RecordTimings ingests external EWMA observations (e.g. from `pw-lease split`).
 func (s *Store) RecordTimings(observations []timing.Observation) (int, error) {
 	s.mu.Lock()
@@ -817,46 +898,45 @@ func workRatio(pendingWork, totalWork int64, pendingCount, totalCount int) float
 	return 0
 }
 
-// computeAdaptiveBatchSize shrinks batch size smoothly toward 1, guaranteeing batch size == 1
-// in the final 30% of remaining work (or when pending specs <= shardTotal).
-func computeAdaptiveBatchSize(maxBatch, pendingCount, shardTotal int, remainingWorkRatio float64) int {
-	if maxBatch <= 1 || pendingCount <= 1 {
-		return 1
+// computeGuidedBatchBudgetMs computes the duration-budgeted guided self-scheduling cap:
+// clamp(remainingWorkMs / (shardTotal * 2), 20s, 90s).
+func computeGuidedBatchBudgetMs(remainingWorkMs int64, shardTotal int) int64 {
+	if shardTotal < 1 {
+		shardTotal = 1
 	}
-	if remainingWorkRatio <= TailShrinkRatio {
-		return 1
+	budget := remainingWorkMs / int64(shardTotal*2)
+	if budget < MinBatchBudgetMs {
+		return MinBatchBudgetMs
 	}
-	if shardTotal > 0 && pendingCount <= shardTotal {
-		return 1
+	if budget > MaxBatchBudgetMs {
+		return MaxBatchBudgetMs
 	}
+	return budget
+}
 
-	scale := (remainingWorkRatio - TailShrinkRatio) / (1.0 - TailShrinkRatio)
-	if scale < 0 {
-		scale = 0
+// computeGuidedCountCap computes min(maxBatch, max(1, pendingCount/shardTotal)).
+func computeGuidedCountCap(maxBatch, pendingCount, shardTotal int) int {
+	if maxBatch < 1 {
+		maxBatch = 1
 	}
-	if scale > 1 {
-		scale = 1
+	if shardTotal < 1 {
+		shardTotal = 1
 	}
-	adaptive := 1 + int(math.Round(scale*float64(maxBatch-1)))
-	if shardTotal > 0 {
-		fairShare := pendingCount / shardTotal
-		if fairShare < 1 {
-			fairShare = 1
-		}
-		if adaptive > fairShare {
-			adaptive = fairShare
-		}
+	fairShare := pendingCount / shardTotal
+	if fairShare < 1 {
+		fairShare = 1
 	}
-	if adaptive < 1 {
-		adaptive = 1
+	capVal := maxBatch
+	if fairShare < capVal {
+		capVal = fairShare
 	}
-	if adaptive > maxBatch {
-		adaptive = maxBatch
+	if pendingCount < capVal {
+		capVal = pendingCount
 	}
-	if adaptive > pendingCount {
-		adaptive = pendingCount
+	if capVal < 1 {
+		return 1
 	}
-	return adaptive
+	return capVal
 }
 
 func normalizeOutcomeStatus(status string) string {

@@ -342,3 +342,80 @@ func TestCLIBearerAuthTokenFlagAndEnv(t *testing.T) {
 		t.Fatalf("run hit unexpected 401 with valid --auth-token: %s", errOut.String())
 	}
 }
+
+func TestCLISplitFrozenRunIDFromGitHubEnv(t *testing.T) {
+	dir := t.TempDir()
+	traceZip := filepath.Join(dir, "trace.zip")
+	createMiniZip(t, traceZip)
+	fakePW := createFakePlaywrightScript(t, dir, traceZip)
+
+	store, err := broker.NewStore(broker.StoreConfig{})
+	if err != nil {
+		t.Fatalf("broker.NewStore: %v", err)
+	}
+	// Seed initial timings: slow=40s, med=20s, fast=5s, fail=7s.
+	_, err = store.RecordTimings([]timing.Observation{
+		{File: "slow.spec.ts", Project: "ui", DurationMs: 40_000, Status: "passed"},
+		{File: "med.spec.ts", Project: "ui", DurationMs: 20_000, Status: "passed"},
+		{File: "fast.spec.ts", Project: "ui", DurationMs: 5_000, Status: "passed"},
+		{File: "fail.spec.ts", Project: "ui", DurationMs: 7_000, Status: "passed"},
+	})
+	if err != nil {
+		t.Fatalf("RecordTimings: %v", err)
+	}
+
+	prevTransport := broker.DefaultTransport
+	broker.DefaultTransport = cliHandlerTransport{handler: broker.NewHandler(store)}
+	defer func() { broker.DefaultTransport = prevTransport }()
+
+	t.Setenv("GITHUB_RUN_ID", "47299999")
+	t.Setenv("GITHUB_RUN_ATTEMPT", "1")
+
+	var out1, err1 bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"split",
+		"--shard", "1/2",
+		"--broker", "http://broker.local",
+		"--pw-cmd", fakePW,
+		"--work-dir", dir,
+		"--project", "ui",
+	}, &out1, &err1)
+	if code != 0 {
+		t.Fatalf("split 1/2 failed (%d): %s", code, err1.String())
+	}
+
+	// Mutate live timings dramatically before shard 2/2 runs.
+	_, err = store.RecordTimings([]timing.Observation{
+		{File: "fast.spec.ts", Project: "ui", DurationMs: 90_000, Status: "passed"},
+		{File: "slow.spec.ts", Project: "ui", DurationMs: 1_000, Status: "passed"},
+	})
+	if err != nil {
+		t.Fatalf("RecordTimings mid-run: %v", err)
+	}
+
+	var out2, err2 bytes.Buffer
+	code = runCLI(context.Background(), []string{
+		"split",
+		"--shard", "2/2",
+		"--broker", "http://broker.local",
+		"--pw-cmd", fakePW,
+		"--work-dir", dir,
+		"--project", "ui",
+	}, &out2, &err2)
+	if code != 0 {
+		t.Fatalf("split 2/2 failed (%d): %s", code, err2.String())
+	}
+
+	seen := make(map[string]int)
+	for _, line := range append(strings.Fields(out1.String()), strings.Fields(out2.String())...) {
+		seen[line]++
+	}
+	if len(seen) != 4 {
+		t.Fatalf("expected 4 unique specs across shards 1/2 + 2/2, got %v (shard1=%q shard2=%q)", seen, out1.String(), out2.String())
+	}
+	for spec, count := range seen {
+		if count != 1 {
+			t.Fatalf("spec %s assigned %d times across frozen split shards", spec, count)
+		}
+	}
+}

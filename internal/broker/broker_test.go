@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"pw-lease/internal/timing"
 )
 
 type handlerTransport struct {
@@ -21,93 +23,205 @@ func (ht handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return rec.Result(), nil
 }
 
-func TestLongestFirstAndAdaptiveTailShrinking(t *testing.T) {
+func TestDurationBudgetedGuidedBatching(t *testing.T) {
 	store, err := NewStore(StoreConfig{})
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
 
-	// 20 specs with equal 10s estimates -> 200s total work.
-	// Final 30% is <= 60s remaining (<= 6 specs).
-	specs := make([]RunSpecInput, 20)
-	for i := 0; i < 20; i++ {
-		specs[i] = RunSpecInput{
-			File:        fmt.Sprintf("spec-%02d.spec.ts", i),
-			EstimatedMs: int64((i + 1) * 1000), // 1s..20s -> total 210s
-		}
+	// Mix of a 423s monster spec, medium specs, and 24 small 5s specs across 6 shards.
+	specs := []RunSpecInput{
+		{File: "monster.spec.ts", EstimatedMs: 423_000},
+		{File: "heavy-a.spec.ts", EstimatedMs: 132_000},
+		{File: "med-a.spec.ts", EstimatedMs: 45_000},
+		{File: "med-b.spec.ts", EstimatedMs: 40_000},
+		{File: "med-c.spec.ts", EstimatedMs: 35_000},
+	}
+	for i := 0; i < 24; i++ {
+		specs = append(specs, RunSpecInput{
+			File:        fmt.Sprintf("small-%02d.spec.ts", i),
+			EstimatedMs: 5_000,
+		})
 	}
 
 	_, err = store.CreateRun(CreateRunRequest{
-		RunID:        "run-shrink",
+		RunID:        "run-guided",
 		Specs:        specs,
-		ShardTotal:   2,
-		MaxBatchSize: 4,
+		ShardTotal:   6,
+		MaxBatchSize: 8,
 	})
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
 
-	// First lease should be longest-first (spec-19, spec-18, spec-17, spec-16) and batch size 4.
-	l1, err := store.Lease("run-shrink", LeaseRequest{WorkerID: "shard-1"})
+	// Batch 1: 423s monster spec must run solo (always lease >= 1, next spec exceeds budgetMs).
+	l1, err := store.Lease("run-guided", LeaseRequest{WorkerID: "shard-1"})
 	if err != nil {
 		t.Fatalf("Lease 1: %v", err)
 	}
-	if len(l1.Specs) != 4 {
-		t.Fatalf("expected initial batch size 4, got %d", len(l1.Specs))
-	}
-	if l1.Specs[0].File != "spec-19.spec.ts" || l1.Specs[3].File != "spec-16.spec.ts" {
-		t.Fatalf("expected longest-first order spec-19..spec-16, got %+v", l1.Specs)
+	if len(l1.Specs) != 1 || l1.Specs[0].File != "monster.spec.ts" {
+		t.Fatalf("expected monster.spec.ts solo in batch 1, got %+v", l1.Specs)
 	}
 
-	// Drain until remaining work ratio drops into final 30%, verifying batch size shrinks to 1.
-	sawTailBatchOfOne := false
-	for step := 0; step < 30; step++ {
-		l, err := store.Lease("run-shrink", LeaseRequest{WorkerID: "shard-2"})
+	// Batch 2: 132s heavy-a runs solo (exceeds 90s max budget on its own).
+	l2, err := store.Lease("run-guided", LeaseRequest{WorkerID: "shard-2"})
+	if err != nil {
+		t.Fatalf("Lease 2: %v", err)
+	}
+	if len(l2.Specs) != 1 || l2.Specs[0].File != "heavy-a.spec.ts" {
+		t.Fatalf("expected heavy-a.spec.ts solo in batch 2, got %+v", l2.Specs)
+	}
+
+	// Remaining work is 45+40+35 + 24*5 = 240s; 240s / (6*2) = 20s -> budgetMs = 20s (floor).
+	// med-a (45s), med-b (40s), med-c (35s) each exceed 20s budget so each runs solo.
+	for _, want := range []string{"med-a.spec.ts", "med-b.spec.ts", "med-c.spec.ts"} {
+		l, err := store.Lease("run-guided", LeaseRequest{WorkerID: "shard-3"})
 		if err != nil {
-			t.Fatalf("Lease step %d: %v", step, err)
+			t.Fatalf("Lease %s: %v", want, err)
 		}
-		if l.Done {
-			break
-		}
-		if len(l.Specs) == 0 {
-			// Complete shard-1's first lease so run can finish.
-			var results []SpecResultInput
-			for _, sp := range l1.Specs {
-				results = append(results, SpecResultInput{File: sp.File, Status: "passed", DurationMs: sp.EstimatedMs})
-			}
-			if _, err := store.Complete("run-shrink", CompleteRequest{LeaseID: l1.LeaseID, WorkerID: "shard-1", Results: results}); err != nil {
-				t.Fatalf("Complete l1: %v", err)
-			}
-			continue
-		}
-		// Before leasing this batch, if ratio was already <= 0.30 (so after leasing it's even smaller),
-		// batch size must be 1. Verify directly via computeAdaptiveBatchSize invariant too.
-		if l.RemainingWorkRatio <= TailShrinkRatio && len(l.Specs) == 1 {
-			sawTailBatchOfOne = true
-		}
-
-		var results []SpecResultInput
-		for _, sp := range l.Specs {
-			results = append(results, SpecResultInput{File: sp.File, Status: "passed", DurationMs: sp.EstimatedMs})
-		}
-		if _, err := store.Complete("run-shrink", CompleteRequest{LeaseID: l.LeaseID, WorkerID: "shard-2", Results: results}); err != nil {
-			t.Fatalf("Complete step %d: %v", step, err)
+		if len(l.Specs) != 1 || l.Specs[0].File != want {
+			t.Fatalf("expected %s solo, got %+v", want, l.Specs)
 		}
 	}
 
-	if !sawTailBatchOfOne {
-		t.Fatalf("expected tail-shrinking batch size of 1 in final 30%% of remaining work")
+	// Remaining: 24 small 5s specs (120s). budgetMs = clamp(120s/12, 20s, 90s) = 20s.
+	// countCap = min(8, max(1, 24/6)) = 4. 4 * 5s = 20s <= 20s -> packs 4 small specs together!
+	lSmall, err := store.Lease("run-guided", LeaseRequest{WorkerID: "shard-4"})
+	if err != nil {
+		t.Fatalf("Lease small batch: %v", err)
+	}
+	if len(lSmall.Specs) != 4 {
+		t.Fatalf("expected 4 small specs packed into 20s budget, got %d (%+v)", len(lSmall.Specs), lSmall.Specs)
 	}
 
-	// Direct boundary check on adaptive batch formula.
-	if b := computeAdaptiveBatchSize(6, 50, 4, 0.30); b != 1 {
-		t.Fatalf("expected batch size 1 at exactly 30%% remaining work, got %d", b)
+	// Direct boundary checks on guided batch formulas.
+	if b := computeGuidedBatchBudgetMs(3_100_000, 6); b != MaxBatchBudgetMs {
+		t.Fatalf("expected 90s cap for 3100s/6 shards, got %d", b)
 	}
-	if b := computeAdaptiveBatchSize(6, 50, 4, 0.15); b != 1 {
-		t.Fatalf("expected batch size 1 at 15%% remaining work, got %d", b)
+	if b := computeGuidedBatchBudgetMs(600_000, 6); b != 50_000 {
+		t.Fatalf("expected 50s budget for 600s/6 shards, got %d", b)
 	}
-	if b := computeAdaptiveBatchSize(6, 50, 4, 1.00); b != 6 {
-		t.Fatalf("expected batch size 6 at 100%% remaining work, got %d", b)
+	if b := computeGuidedBatchBudgetMs(60_000, 6); b != MinBatchBudgetMs {
+		t.Fatalf("expected 20s floor for 60s/6 shards, got %d", b)
+	}
+	if c := computeGuidedCountCap(8, 120, 6); c != 8 {
+		t.Fatalf("expected count cap 8 for 120 pending / 6 shards, got %d", c)
+	}
+	if c := computeGuidedCountCap(8, 24, 6); c != 4 {
+		t.Fatalf("expected count cap 4 for 24 pending / 6 shards, got %d", c)
+	}
+	if c := computeGuidedCountCap(8, 3, 6); c != 1 {
+		t.Fatalf("expected count cap 1 for 3 pending / 6 shards, got %d", c)
+	}
+}
+
+func TestFrozenTimingsSnapshotPerRunIDAndPruning(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+	timingsFile := filepath.Join(dir, "timings.json")
+
+	store, err := NewStore(StoreConfig{
+		StateFile:   stateFile,
+		TimingsFile: timingsFile,
+		Clock:       clock,
+	})
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	client := &Client{
+		BaseURL: "https://broker.local",
+		HTTPClient: &http.Client{
+			Transport: handlerTransport{handler: NewHandler(store)},
+		},
+	}
+	ctx := context.Background()
+
+	// Seed initial timing for spec-a = 10s.
+	if _, err := client.PostTimings(ctx, []timing.Observation{
+		{File: "spec-a.spec.ts", Project: "ui", DurationMs: 10_000, Status: "passed"},
+	}); err != nil {
+		t.Fatalf("seed PostTimings: %v", err)
+	}
+
+	// Shard 1 fetches frozen timings for run gha-100-1.
+	snap1, err := client.GetTimingsForRun(ctx, "gha-100-1")
+	if err != nil {
+		t.Fatalf("GetTimingsForRun shard 1: %v", err)
+	}
+	key := timing.TimingKey("ui", "spec-a.spec.ts")
+	if got := snap1.Specs[key].EWMAMs; got != 10_000 {
+		t.Fatalf("expected frozen initial EWMAMs=10000, got %v", got)
+	}
+
+	// Shard 1 finishes and posts a dramatically different duration (50s) + a new spec before stalled Shard 6 starts.
+	if _, err := client.PostTimings(ctx, []timing.Observation{
+		{File: "spec-a.spec.ts", Project: "ui", DurationMs: 50_000, Status: "passed"},
+		{File: "spec-b.spec.ts", Project: "ui", DurationMs: 25_000, Status: "passed"},
+	}); err != nil {
+		t.Fatalf("mid-run PostTimings: %v", err)
+	}
+
+	// Stalled Shard 6 fetches timings for the SAME run_id and must receive the exact frozen snapshot.
+	snap6, err := client.GetTimingsForRun(ctx, "gha-100-1")
+	if err != nil {
+		t.Fatalf("GetTimingsForRun shard 6: %v", err)
+	}
+	if got := snap6.Specs[key].EWMAMs; got != 10_000 {
+		t.Fatalf("expected frozen shard-6 EWMAMs=10000, got %v", got)
+	}
+	if _, exists := snap6.Specs[timing.TimingKey("ui", "spec-b.spec.ts")]; exists {
+		t.Fatalf("frozen snapshot must not include spec-b added mid-run")
+	}
+
+	// A fresh run_id and live GET /v1/timings must see the updated EWMA timings.
+	snapNext, err := client.GetTimingsForRun(ctx, "gha-101-1")
+	if err != nil {
+		t.Fatalf("GetTimingsForRun next run: %v", err)
+	}
+	if got := snapNext.Specs[key].EWMAMs; got <= 10_000 {
+		t.Fatalf("expected updated EWMAMs > 10000 for new run_id, got %v", got)
+	}
+	if _, exists := snapNext.Specs[timing.TimingKey("ui", "spec-b.spec.ts")]; !exists {
+		t.Fatalf("expected spec-b in new run snapshot")
+	}
+
+	// Verify frozen snapshot survives broker restart from state.json.
+	reloaded, err := NewStore(StoreConfig{
+		StateFile:   stateFile,
+		TimingsFile: timingsFile,
+		Clock:       clock,
+	})
+	if err != nil {
+		t.Fatalf("reload NewStore: %v", err)
+	}
+	snapReload, err := reloaded.TimingsSnapshotForRun("gha-100-1")
+	if err != nil {
+		t.Fatalf("reloaded TimingsSnapshotForRun: %v", err)
+	}
+	if got := snapReload.Specs[key].EWMAMs; got != 10_000 {
+		t.Fatalf("expected persisted frozen EWMAMs=10000 after reload, got %v", got)
+	}
+
+	// Verify snapshot map prunes oldest entries beyond MaxTimingSnapshots (100).
+	for i := 0; i < MaxTimingSnapshots+15; i++ {
+		now = now.Add(time.Second)
+		if _, err := reloaded.TimingsSnapshotForRun(fmt.Sprintf("prune-run-%03d", i)); err != nil {
+			t.Fatalf("TimingsSnapshotForRun prune %d: %v", i, err)
+		}
+	}
+	if got := len(reloaded.timingSnapshots); got != MaxTimingSnapshots {
+		t.Fatalf("expected %d retained timing snapshots after pruning, got %d", MaxTimingSnapshots, got)
+	}
+	if _, ok := reloaded.timingSnapshots["gha-100-1"]; ok {
+		t.Fatalf("expected oldest snapshot gha-100-1 to be pruned")
+	}
+	newestID := fmt.Sprintf("prune-run-%03d", MaxTimingSnapshots+14)
+	if _, ok := reloaded.timingSnapshots[newestID]; !ok {
+		t.Fatalf("expected newest snapshot %s to be retained", newestID)
 	}
 }
 

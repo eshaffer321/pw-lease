@@ -69,8 +69,16 @@ func (c *Client) Summary(ctx context.Context, runID string) (RunSummary, error) 
 }
 
 func (c *Client) GetTimings(ctx context.Context) (timing.Snapshot, error) {
+	return c.GetTimingsForRun(ctx, "")
+}
+
+func (c *Client) GetTimingsForRun(ctx context.Context, runID string) (timing.Snapshot, error) {
 	var resp timing.Snapshot
-	err := c.doJSON(ctx, http.MethodGet, "/v1/timings", nil, &resp)
+	path := "/v1/timings"
+	if id := strings.TrimSpace(runID); id != "" {
+		path += "?run_id=" + url.QueryEscape(id)
+	}
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &resp)
 	return resp, err
 }
 
