@@ -312,6 +312,8 @@ func TestPlaywright164TraceV10FileResourceGroupAndPairedActions(t *testing.T) {
 		`{"type":"after","callId":"call@1","endTime":20}`,
 		`{"type":"before","callId":"call@2","startTime":100,"class":"Test","method":"step","title":"Navigate to \"/onboarding\""}`,
 		`{"type":"after","callId":"call@2","endTime":820}`,
+		`{"type":"before","callId":"wbez@58","startTime":850,"class":"Test","method":"pw:api","title":"Evaluate"}`,
+		`{"type":"after","callId":"wbez@58","endTime":885}`,
 		`{"type":"before","callId":"call@3","startTime":900,"class":"Test","method":"step","title":"Expect \"toBeVisible\""}`,
 		`{"type":"after","callId":"call@3","endTime":3920,"error":{"name":"Error","message":"expect(locator).toBeVisible() failed"}}`,
 	}, "\n") + "\n"
@@ -320,6 +322,8 @@ func TestPlaywright164TraceV10FileResourceGroupAndPairedActions(t *testing.T) {
 		`{"version":10,"type":"context-options","origin":"library","browserName":"chromium"}`,
 		`{"type":"before","callId":"call@1","startTime":105,"class":"Frame","method":"goto","params":{"url":"/onboarding"}}`,
 		`{"type":"after","callId":"call@1","endTime":788}`,
+		`{"type":"before","callId":"wbez@58","startTime":851,"class":"Frame","method":"evaluateExpression"}`,
+		`{"type":"after","callId":"wbez@58","endTime":880}`,
 		`{"type":"before","callId":"call@2","startTime":904,"class":"Frame","method":"expect","title":"Expect \"toBeVisible\"","params":{"selector":"internal:testid=[data-testid=\"pw-lease-smoke\"s]"}}`,
 		`{"type":"after","callId":"call@2","endTime":3914,"error":{"name":"Error","message":"expect(locator).toBeVisible() failed"}}`,
 	}, "\n") + "\n"
@@ -342,13 +346,16 @@ func TestPlaywright164TraceV10FileResourceGroupAndPairedActions(t *testing.T) {
 	}
 
 	pkt := BuildPacket(pt, PacketOptions{Retries: 1})
-	if len(pkt.LastActions) != 2 {
-		t.Fatalf("expected 2 collapsed actions (excluding group=configuration and deduplicating paired test/browser steps), got %+v", pkt.LastActions)
+	if len(pkt.LastActions) != 3 {
+		t.Fatalf("expected 3 collapsed actions (excluding group=configuration and deduplicating paired test/browser steps + shared v10 callId), got %+v", pkt.LastActions)
 	}
 	if !strings.Contains(pkt.LastActions[0].Label, "/onboarding") {
 		t.Fatalf("expected /onboarding action first, got %+v", pkt.LastActions[0])
 	}
-	if pkt.LastActions[1].Label != `Expect "toBeVisible" (testid=pw-lease-smoke)` || !pkt.LastActions[1].Failed {
-		t.Fatalf("expected cleaned testid label on failing action, got %+v", pkt.LastActions[1])
+	if pkt.LastActions[1].Label != "Evaluate" {
+		t.Fatalf("expected shared v10 callId to collapse to Evaluate, got %+v", pkt.LastActions[1])
+	}
+	if pkt.LastActions[2].Label != `Expect "toBeVisible" (testid=pw-lease-smoke)` || !pkt.LastActions[2].Failed {
+		t.Fatalf("expected cleaned testid label on failing action, got %+v", pkt.LastActions[2])
 	}
 }

@@ -455,14 +455,20 @@ func isPairedCrossStreamAction(prev, cur ParsedAction) bool {
 	if prev.Ordinal == "" || cur.Ordinal == "" || prev.Ordinal == cur.Ordinal {
 		return false
 	}
-	if (prev.Error != "") != (cur.Error != "") {
-		return false
-	}
 	dt := cur.StartTime - prev.StartTime
 	if dt < 0 {
 		dt = -dt
 	}
 	if dt > 100 {
+		return false
+	}
+	// Playwright 1.64+ (trace v10) emits a shared worker-prefixed callId (e.g. "wbez@58", not
+	// generic sequential "call@N") in both test.trace ("Evaluate" / "Get cookies") and
+	// N-trace.trace ("Frame.evaluateExpression" / "BrowserContext.cookies").
+	if prev.CallID != "" && prev.CallID == cur.CallID && !strings.HasPrefix(prev.CallID, "call@") {
+		return true
+	}
+	if (prev.Error != "") != (cur.Error != "") {
 		return false
 	}
 	lPrev := formatActionLabel(prev)
@@ -484,9 +490,12 @@ func isPairedCrossStreamAction(prev, cur ParsedAction) bool {
 }
 
 func mergePairedAction(prev, cur ParsedAction) ParsedAction {
-	// Prefer the entry with richer target/selector detail; preserve max duration and error/location.
+	// Prefer the entry with richer target/selector detail (or human-readable Title when neither has Target);
+	// preserve max duration and error/location.
 	best := prev
-	if (cur.Target != "" && prev.Target == "") || (cur.Target != "" && len(formatActionLabel(cur)) > len(formatActionLabel(prev))) {
+	if (cur.Target != "" && prev.Target == "") ||
+		(cur.Target != "" && len(formatActionLabel(cur)) > len(formatActionLabel(prev))) ||
+		(cur.Target == "" && prev.Target == "" && cur.Title != "" && prev.Title == "") {
 		best = cur
 	}
 	if cur.DurationMs > best.DurationMs {
